@@ -84,7 +84,7 @@ namespace BTPlayer
             isDownloading = true;
 
             string destinationPath = Path.Combine(
-                Directory.GetCurrentDirectory(),
+                AppContext.BaseDirectory,
                 "res",
                 "btplayer.zip");
 

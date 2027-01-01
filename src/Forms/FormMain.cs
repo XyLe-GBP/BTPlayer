@@ -1,16 +1,12 @@
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
-using System.Net.NetworkInformation;
-using System.Runtime;
-using System.Runtime.InteropServices;
 using System.Threading;
-using System.Windows;
 using Windows.Devices.Enumeration;
 using Windows.Devices.Radios;
+using Windows.Gaming.Input;
 using Windows.Media.Audio;
 using Windows.System;
-using Application = System.Windows.Forms.Application;
 using FontStyle = System.Drawing.FontStyle;
 using MessageBox = System.Windows.Forms.MessageBox;
 using Localization = BTPlayer.Localizations.Localization;
@@ -25,7 +21,7 @@ namespace BTPlayer
             UseProxy = false,
             UseCookies = false
         };
-        private static readonly HttpClient appUpdatechecker = new(handler);
+        private static readonly HttpClient appUpdateChecker = new(handler) { Timeout = TimeSpan.FromSeconds(10) };
         #endregion
 
         private const string SettingsFileName = "last_device.txt";
@@ -45,18 +41,11 @@ namespace BTPlayer
             TimeSpan.FromSeconds(5),
             TimeSpan.FromSeconds(10)
         ];
-        private static readonly TimeSpan[] TransientClosedRecoveryDelays =
-        [
-            TimeSpan.FromMilliseconds(180),
-            TimeSpan.FromMilliseconds(650),
-            TimeSpan.FromSeconds(1.5),
-            TimeSpan.FromSeconds(3)
-        ];
+        private static readonly TimeSpan RecoveryMinimumInterval = TimeSpan.FromSeconds(2);
+        private static readonly TimeSpan ControllerRecoveryMinimumInterval = TimeSpan.FromSeconds(5);
         private static readonly TimeSpan CompatibilityReopenDelay = TimeSpan.FromSeconds(2);
-        private static readonly TimeSpan CompatibilityRestartPause = TimeSpan.FromMilliseconds(900);
-        private static readonly TimeSpan CompatibilityStartSettleDelay = TimeSpan.FromMilliseconds(350);
-        private const uint PlaybackTimerResolutionMs = 1;
         private const int WmAppCommand = 0x0319;
+        private static readonly TimeSpan TransientCloseLogInterval = TimeSpan.FromSeconds(5);
 
         private DeviceWatcher? deviceWatcher;
         private readonly Dictionary<string, DeviceInformation> devices = new();
@@ -65,20 +54,26 @@ namespace BTPlayer
         private readonly Dictionary<string, CancellationTokenSource> pendingOpenWarmupRefreshes = new();
         private readonly Dictionary<string, CancellationTokenSource> pendingCompatibilityReopens = new();
         private readonly Dictionary<string, CancellationTokenSource> pendingTransientOpenRefreshes = new();
+        private long? transientClosedAt;
+        private long? lastCloseLog;
         private readonly SemaphoreSlim audioConnectionLock = new(1, 1);
+        private readonly PlaybackRecovery playbackRecovery;
+        private readonly bool audioDiagnosticsMode;
 
-        private ProcessPriorityClass? originalPriorityClass;
-        private ThreadPriority? originalThreadPriority;
-        private GCLatencyMode? originalGcLatencyMode;
-        private nint avrtTaskHandle;
-        private uint avrtTaskIndex;
-        private bool playbackTimerResolutionApplied;
+        private readonly LowLatencyOutput lowLatencyOutput;
+        private FormLatency? latencyWindow;
+        private readonly CancellationTokenSource lifetime = new();
+        private PlaybackSettings settings = new();
+        private bool playbackBusy;
+        private int connectedWirelessGamepadCount;
+        private bool gamepadMonitorInitialized;
+        private XboxAudioPriority? xboxAudioPriority;
+        private bool isClosing;
         private string? currentOpenedDeviceId;
         private string? lastSelectedDeviceId;
+        private string? lastPersistedDeviceId;
         private string? pendingRestoreDeviceId;
         private bool suppressSelectionPersistence;
-        private bool autoPlayOnDeviceConnected;
-        private bool compatibilityReopenOnOpen;
         private bool initialOpenWarmupRefreshScheduled;
 
         private NotifyIcon? trayIcon;
@@ -89,7 +84,6 @@ namespace BTPlayer
         private ToolStripMenuItem? trayDisconnectMenuItem;
         private ToolStripMenuItem? trayExitMenuItem;
 
-        //private ImageList? deviceStateImageList;
         private Bitmap? iconDefault;
         private Bitmap? iconReady;
         private Bitmap? iconConnected;
@@ -98,52 +92,21 @@ namespace BTPlayer
         private Font? normalListFont;
         private Font? boldListFont;
 
-        private enum AvrtPriority
+        public FormMain() : this(audioDiagnosticsMode: false)
         {
-            VeryLow = -2,
-            Low = -1,
-            Normal = 0,
-            High = 1,
-            Critical = 2
         }
 
-        [DllImport("winmm.dll")]
-        private static extern uint timeBeginPeriod(uint uPeriod);
-
-        [DllImport("winmm.dll")]
-        private static extern uint timeEndPeriod(uint uPeriod);
-
-        [DllImport("avrt.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern nint AvSetMmThreadCharacteristics(string taskName, out uint taskIndex);
-
-        [DllImport("avrt.dll", SetLastError = true)]
-        private static extern bool AvRevertMmThreadCharacteristics(nint avrtHandle);
-
-        [DllImport("avrt.dll", SetLastError = true)]
-        private static extern bool AvSetMmThreadPriority(nint avrtHandle, AvrtPriority priority);
-
-        public FormMain()
+        internal FormMain(bool audioDiagnosticsMode)
         {
+            this.audioDiagnosticsMode = audioDiagnosticsMode;
+            playbackRecovery = new PlaybackRecovery(audioConnectionLock);
+            lowLatencyOutput = new LowLatencyOutput(PostDeviceEvent, Log);
             InitializeComponent();
         }
 
         private async void FormMain_Load(object sender, EventArgs e)
         {
-            if (File.Exists(Directory.GetCurrentDirectory() + @"\updated.dat"))
-            {
-                File.Delete(Directory.GetCurrentDirectory() + @"\updated.dat");
-                string updpath = Directory.GetCurrentDirectory()[..Directory.GetCurrentDirectory().LastIndexOf('\\')];
-                File.Delete(updpath + @"\updater.exe");
-                File.Delete(updpath + @"\btplayer.zip");
-                Common.Utils.DeleteDirectory(updpath + @"\updater-temp");
-
-                MessageBox.Show(this, Localization.UpdateCompletedCaption, Localization.DoneCaption, MessageBoxButtons.OK, MessageBoxIcon.Information);
-            }
-            else
-            {
-                var update = Task.Run(() => CheckForUpdatesForInit());
-                update.Wait();
-            }
+            bool updated = !audioDiagnosticsMode && File.Exists(Path.Combine(AppDirectory, "updated.dat"));
 
             FileVersionInfo ver = FileVersionInfo.GetVersionInfo(System.Windows.Forms.Application.ExecutablePath);
             if (ver.FileVersion is not null)
@@ -168,41 +131,73 @@ namespace BTPlayer
             InitializeDeviceGrid();
             InitializeTrayIcon();
             InitializePlaybackInputGuard();
+            if (!audioDiagnosticsMode)
+            {
+                InitializeGamepadCoexistenceMonitor();
+            }
             LoadLastSelectedDevice();
             LoadAppSettings();
+            button_Connect.MouseDown += PrepareOutputOnPress;
+            button_Open.MouseDown += PrepareOutputOnPress;
+            VisibleChanged += (_, _) =>
+            {
+                UpdatePeriodDisplay();
+                if (!Visible) latencyWindow?.Close();
+            };
+            Disposed += (_, _) => StopPeriodMonitor();
+            UpdatePeriodDisplay();
+            if (!audioDiagnosticsMode)
+            {
+                Log($"Low latency: {settings.LowLatency}, compatibility correction: {settings.CompatibilityReopenOnOpen}");
+            }
 
             SetConnectionState(Localization.ConnectionDisconectCaption);
-            Log("Application started.");
+            Log($"Application started. .NET {Environment.Version}");
+            if (audioDiagnosticsMode)
+            {
+                Text += GetUiText(" [Audio Diagnostics]", " [音声診断]");
+                toolStripButton_Settings.Enabled = false;
+                toolStripButton_Update.Enabled = false;
+                Log("Audio diagnostics enabled: no controller API initialization, automatic refresh/recovery, or runtime tuning.");
+                Log("Audio diagnostics: settings are read-only; connect, open, resync and disconnect remain available.");
+            }
 
             toolStripButton_Add.Text = Localization.AddDeviceMenuCaption;
             toolStripButton_Remove.Text = Localization.RemoveDiviceMenuCaption;
             toolStripButton_Refresh.Text = Localization.RefreshDeviceCaption;
             toolStripButton_Settings.Text = GetUiText("Settings", "設定");
+            toolStripButton_Latency.Text = GetUiText("Measure latency", "遅延測定");
             toolStripButton_Update.Text = Localization.UpdateMenuCaption;
             toolStripButton_About.Text = Localization.AboutMenuCaption;
             toolStripButton_Exit.Text = Localization.ExitCaption;
             label_DeviceList.Text = Localization.DeviceListCaption;
             label_Log.Text = Localization.LogCaption;
 
-            if (!await EnsureBluetoothAvailableAsync())
+            if (!await EnsureBluetoothAvailableAsync() || isClosing)
             {
                 return;
             }
 
-            UpdateOpenButtonState();
-            UpdateConnectButtonState();
-            UpdateTrayMenuState();
-            UpdateTrayTooltip();
-            UpdateActionButtonStyle();
+            RefreshConnectionUi();
 
             StartDeviceWatcher();
 
-            Log("Device watcher started.");
+            if (updated)
+                FinishUpdate();
+            else if (!audioDiagnosticsMode)
+                await CheckForUpdatesAsync(automatic: true);
         }
 
         private void FormMain_FormClosing(object sender, FormClosingEventArgs e)
         {
+            isClosing = true;
+            UpdateXboxPriority();
+            latencyWindow?.Close();
+            StopPeriodMonitor();
+            lifetime.Cancel();
+            lowLatencyOutput.Stop();
             SaveLastSelectedDevice();
+            DisposeGamepadCoexistenceMonitor();
 
             if (trayIcon != null)
             {
@@ -213,51 +208,19 @@ namespace BTPlayer
 
             StopDeviceWatcher(false);
 
-            foreach (var closeConfirmation in pendingCloseConfirmations.Values)
+            foreach (var pair in audioPlaybackConnections.ToArray())
             {
-                closeConfirmation.Cancel();
-                closeConfirmation.Dispose();
+                ReleaseConnection(pair.Key, GetUiText("Application closing", "アプリ終了"));
             }
 
-            pendingCloseConfirmations.Clear();
-
-            foreach (var warmupRefresh in pendingOpenWarmupRefreshes.Values)
-            {
-                warmupRefresh.Cancel();
-                warmupRefresh.Dispose();
-            }
-
-            pendingOpenWarmupRefreshes.Clear();
-
-            foreach (var compatibilityReopen in pendingCompatibilityReopens.Values)
-            {
-                compatibilityReopen.Cancel();
-                compatibilityReopen.Dispose();
-            }
-
-            pendingCompatibilityReopens.Clear();
-
-            foreach (var transientOpenRefresh in pendingTransientOpenRefreshes.Values)
-            {
-                transientOpenRefresh.Cancel();
-                transientOpenRefresh.Dispose();
-            }
-
-            pendingTransientOpenRefreshes.Clear();
-
-            foreach (var pair in audioPlaybackConnections)
-            {
-                pair.Value.StateChanged -= AudioPlaybackConnection_ConnectionStateChanged;
-                DisposePlaybackConnection(pair.Value, GetUiText("Application closing", "アプリ終了"));
-            }
-
-            audioPlaybackConnections.Clear();
-            currentOpenedDeviceId = null;
-            RestorePlaybackRuntimeSettings();
-
+            trayMenu?.Dispose();
+            iconDefault?.Dispose();
+            iconReady?.Dispose();
+            iconConnected?.Dispose();
+            iconError?.Dispose();
+            lifetime.Dispose();
             normalListFont?.Dispose();
             boldListFont?.Dispose();
-            components?.Dispose();
         }
 
         private async Task<bool> EnsureBluetoothAvailableAsync()
@@ -265,6 +228,7 @@ namespace BTPlayer
             try
             {
                 var radios = await Radio.GetRadiosAsync();
+                if (isClosing) return false;
                 var bluetoothRadio = radios.FirstOrDefault(r => r.Kind == RadioKind.Bluetooth);
 
                 if (bluetoothRadio == null)
@@ -284,6 +248,7 @@ namespace BTPlayer
             }
             catch (Exception ex)
             {
+                if (isClosing) return false;
                 MessageBox.Show(
                     string.Format(Localization.BluetoothException, ex.Message),
                     "BlueTooth audio Player",
@@ -316,77 +281,22 @@ namespace BTPlayer
             {
                 dataGridView_Device.ClearSelection();
 
-                DataGridViewRow? targetRow = null;
+                DataGridViewRow? FindRow(string? id) => id == null ? null :
+                    dataGridView_Device.Rows.Cast<DataGridViewRow>()
+                        .FirstOrDefault(row => row.Tag is DeviceInformation device && device.Id == id);
 
-                // 1. Open中デバイスを最優先
-                if (!string.IsNullOrWhiteSpace(currentOpenedDeviceId))
+                var targetRow = FindRow(currentOpenedDeviceId)
+                    ?? FindRow(audioPlaybackConnections.Keys.FirstOrDefault())
+                    ?? FindRow(pendingRestoreDeviceId)
+                    ?? FindRow(lastSelectedDeviceId)
+                    ?? dataGridView_Device.Rows[0];
+
+                targetRow.Selected = true;
+                dataGridView_Device.CurrentCell = targetRow.Cells["colName"];
+                if (targetRow.Tag is DeviceInformation selectedInfo)
                 {
-                    foreach (DataGridViewRow row in dataGridView_Device.Rows)
-                    {
-                        if (row.Tag is DeviceInformation info && info.Id == currentOpenedDeviceId)
-                        {
-                            targetRow = row;
-                            break;
-                        }
-                    }
-                }
-
-                // 2. Connect済みデバイス
-                if (targetRow == null && audioPlaybackConnections.Count > 0)
-                {
-                    string? connectedDeviceId = audioPlaybackConnections.Keys.FirstOrDefault();
-                    if (!string.IsNullOrWhiteSpace(connectedDeviceId))
-                    {
-                        foreach (DataGridViewRow row in dataGridView_Device.Rows)
-                        {
-                            if (row.Tag is DeviceInformation info && info.Id == connectedDeviceId)
-                            {
-                                targetRow = row;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                // 3. 起動時復元対象を最優先
-                if (targetRow == null && !string.IsNullOrWhiteSpace(pendingRestoreDeviceId))
-                {
-                    foreach (DataGridViewRow row in dataGridView_Device.Rows)
-                    {
-                        if (row.Tag is DeviceInformation info && info.Id == pendingRestoreDeviceId)
-                        {
-                            targetRow = row;
-                            pendingRestoreDeviceId = null;
-                            break;
-                        }
-                    }
-                }
-
-                // 4. 通常の前回選択
-                if (targetRow == null && !string.IsNullOrWhiteSpace(lastSelectedDeviceId))
-                {
-                    foreach (DataGridViewRow row in dataGridView_Device.Rows)
-                    {
-                        if (row.Tag is DeviceInformation info && info.Id == lastSelectedDeviceId)
-                        {
-                            targetRow = row;
-                            break;
-                        }
-                    }
-                }
-
-                // 5. 見つからなければ先頭
-                targetRow ??= dataGridView_Device.Rows.Count > 0 ? dataGridView_Device.Rows[0] : null;
-
-                if (targetRow != null)
-                {
-                    targetRow.Selected = true;
-                    dataGridView_Device.CurrentCell = targetRow.Cells["colName"];
-
-                    if (targetRow.Tag is DeviceInformation selectedInfo)
-                    {
-                        lastSelectedDeviceId = selectedInfo.Id;
-                    }
+                    if (pendingRestoreDeviceId == selectedInfo.Id) pendingRestoreDeviceId = null;
+                    lastSelectedDeviceId = selectedInfo.Id;
                 }
             }
             finally
@@ -424,7 +334,7 @@ namespace BTPlayer
                 return;
             }
 
-            if (audioPlaybackConnections.ContainsKey(selectedDevice.Id) ||
+            if (playbackBusy || audioPlaybackConnections.ContainsKey(selectedDevice.Id) ||
                 currentOpenedDeviceId == selectedDevice.Id)
             {
                 MessageBox.Show(Localization.BluetoothAlreadyDeviceDelete);
@@ -437,7 +347,6 @@ namespace BTPlayer
 
             var confirm = MessageBox.Show(
                 string.Format(Localization.BluetoothDeviceDeleteConfirm, $"\"{displayName}\""),
-                //$"\"{displayName}\" を削除しますか？",
                 "BlueTooth audio Player",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Question);
@@ -447,19 +356,26 @@ namespace BTPlayer
                 return;
             }
 
+            if (playbackBusy || isClosing || audioPlaybackConnections.ContainsKey(selectedDevice.Id)) return;
+            playbackBusy = true;
+            RefreshConnectionUi();
             try
             {
                 Log("Removing device: " + displayName);
 
                 var result = await selectedDevice.Pairing.UnpairAsync();
+                if (isClosing) return;
 
                 Log($"Unpair result: {result.Status}");
 
                 if (result.Status == DeviceUnpairingResultStatus.Unpaired ||
                     result.Status == DeviceUnpairingResultStatus.AlreadyUnpaired)
                 {
-                    SetConnectionState(Localization.ConnectionDisconectCaption);
-                    RefreshDeviceList();
+                    if (audioPlaybackConnections.Count == 0)
+                    {
+                        SetConnectionState(Localization.ConnectionDisconectCaption);
+                        StopDeviceWatcher(clearList: true);
+                    }
                 }
                 else
                 {
@@ -472,12 +388,17 @@ namespace BTPlayer
             }
             catch (Exception ex)
             {
+                if (isClosing) return;
                 Log("Remove failed: " + ex.Message);
                 MessageBox.Show(
                     string.Format(Localization.BluetoothDeviceDeleteFailed, ex.Message),
                     "BlueTooth audio Player",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Error);
+            }
+            finally
+            {
+                FinishCommand();
             }
         }
 
@@ -670,6 +591,129 @@ namespace BTPlayer
             toolStrip_Main.TabStop = false;
         }
 
+        private void InitializeGamepadCoexistenceMonitor()
+        {
+            try
+            {
+                gamepadMonitorInitialized = true;
+                Gamepad.GamepadAdded += Gamepad_GamepadAdded;
+                Gamepad.GamepadRemoved += Gamepad_GamepadRemoved;
+                connectedWirelessGamepadCount = Gamepad.Gamepads.Count(gamepad => gamepad.IsWireless);
+                Log("Wireless game controllers at startup: " + connectedWirelessGamepadCount);
+            }
+            catch (Exception ex)
+            {
+                DisposeGamepadCoexistenceMonitor();
+                Log("Game controller monitor unavailable: " + ex.Message);
+            }
+        }
+
+        private void DisposeGamepadCoexistenceMonitor()
+        {
+            if (!gamepadMonitorInitialized)
+            {
+                return;
+            }
+
+            try
+            {
+                Gamepad.GamepadAdded -= Gamepad_GamepadAdded;
+                Gamepad.GamepadRemoved -= Gamepad_GamepadRemoved;
+            }
+            catch (Exception ex)
+            {
+                Log("Game controller monitor dispose warning: " + ex.Message);
+            }
+
+            gamepadMonitorInitialized = false;
+            connectedWirelessGamepadCount = 0;
+        }
+
+        private void Gamepad_GamepadAdded(object? sender, Gamepad gamepad)
+        {
+            PostDeviceEvent(HandleGamepadConnectionChanged);
+        }
+
+        private void Gamepad_GamepadRemoved(object? sender, Gamepad gamepad)
+        {
+            PostDeviceEvent(HandleGamepadConnectionChanged);
+        }
+
+        private void HandleGamepadConnectionChanged()
+        {
+            if (!gamepadMonitorInitialized)
+            {
+                return;
+            }
+
+            UpdateXboxPriority();
+            int previousCount = connectedWirelessGamepadCount;
+            try
+            {
+                connectedWirelessGamepadCount = Gamepad.Gamepads.Count(gamepad => gamepad.IsWireless);
+            }
+            catch
+            {
+                return;
+            }
+
+            if (connectedWirelessGamepadCount == previousCount)
+            {
+                return;
+            }
+
+            Log("Wireless game controllers: " + connectedWirelessGamepadCount);
+            if (IsGamepadCoexistenceActive()) CancelControllerCorrections();
+        }
+
+        private void CancelControllerCorrections()
+        {
+            if (!string.IsNullOrWhiteSpace(currentOpenedDeviceId))
+            {
+                CancelOpenWarmupRefreshes(currentOpenedDeviceId);
+                CancelCompatibilityReopen(currentOpenedDeviceId);
+                Log("Automatic compatibility refresh paused during wireless controller use.");
+            }
+        }
+
+        private bool IsGamepadCoexistenceActive()
+        {
+            return connectedWirelessGamepadCount > 0 ||
+                (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) && xboxAudioPriority?.HasController == true);
+        }
+
+        private void UpdateXboxPriority()
+        {
+            if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return;
+            bool enabled = settings.ShouldAdjustXbox(currentOpenedDeviceId != null && !isClosing, audioDiagnosticsMode);
+            if (enabled)
+                xboxAudioPriority ??= new XboxAudioPriority(PostDeviceEvent, Log, CancelControllerCorrections);
+            xboxAudioPriority?.Refresh(enabled);
+        }
+
+        private void PostDeviceEvent(Action callback)
+        {
+            if (isClosing || IsDisposed || Disposing || !IsHandleCreated)
+            {
+                return;
+            }
+
+            try
+            {
+                BeginInvoke(new Action(() =>
+                {
+                    if (!isClosing && !IsDisposed && !Disposing)
+                    {
+                        callback();
+                    }
+                }));
+            }
+            catch (InvalidOperationException)
+            {
+                // The form handle may be destroyed between the check and post.
+            }
+        }
+
         private void RemovePlaybackControlFocus()
         {
             if (InvokeRequired)
@@ -696,7 +740,7 @@ namespace BTPlayer
             trayMenu = new ContextMenuStrip();
 
             trayShowMenuItem = new ToolStripMenuItem(Localization.ShowCaption, null, (_, __) => RestoreFromTray());
-            trayConnectMenuItem = new ToolStripMenuItem(Localization.ConnectCaption, null, async (_, __) => await ConnectSelectedDeviceAsync())
+            trayConnectMenuItem = new ToolStripMenuItem(Localization.ConnectCaption, null, async (_, __) => await RunCommandAsync(PlaybackCommand.Connect, GetSelectedDeviceId()))
             {
                 ForeColor = Color.SeaGreen,
             };
@@ -704,7 +748,7 @@ namespace BTPlayer
             {
                 ForeColor = Color.DodgerBlue,
             };
-            trayDisconnectMenuItem = new ToolStripMenuItem(Localization.DisconnectCaption, null, async (_, __) => await DisconnectSelectedDeviceAsync())
+            trayDisconnectMenuItem = new ToolStripMenuItem(Localization.DisconnectCaption, null, async (_, __) => await RunCommandAsync(PlaybackCommand.Disconnect, audioPlaybackConnections.Keys.FirstOrDefault()))
             {
                 ForeColor = Color.Crimson,
             };
@@ -776,13 +820,18 @@ namespace BTPlayer
 
         private void Log(string message)
         {
-            if (InvokeRequired)
+            if (isClosing || IsDisposed || Disposing)
             {
-                BeginInvoke(new Action(() => Log(message)));
                 return;
             }
 
-            string line = $"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}";
+            if (InvokeRequired)
+            {
+                PostDeviceEvent(() => Log(message));
+                return;
+            }
+
+            string line = $"[{DateTime.Now:HH:mm:ss.fff}] {message}{Environment.NewLine}";
             textBox_Log.AppendText(line);
             TrimLogIfNeeded();
         }
@@ -795,7 +844,9 @@ namespace BTPlayer
             }
 
             string text = textBox_Log.Text;
-            int trimLength = text.Length - MaxLogTextLength;
+            // Leave headroom so long sessions do not rewrite all 60k characters
+            // on every subsequent log event.
+            int trimLength = text.Length - MaxLogTextLength * 3 / 4;
             int lineBreakIndex = text.IndexOf(Environment.NewLine, trimLength, StringComparison.Ordinal);
 
             if (lineBreakIndex >= 0)
@@ -903,8 +954,6 @@ namespace BTPlayer
 
                 row.Cells["colState"].Value = Localization.DetectedCaption;
             }
-
-            RefreshDeviceRowAppearance();
         }
 
         /// <summary>
@@ -928,70 +977,22 @@ namespace BTPlayer
                     break;
                 }
             }
-
-            RefreshDeviceRowAppearance();
         }
 
         // Update系ヘルパー
 
-        private void UpdateOpenButtonState()
+        private void UpdateActionButtons()
         {
-            if (InvokeRequired)
-            {
-                BeginInvoke(new Action(UpdateOpenButtonState));
-                return;
-            }
-
-            var selectedDeviceId = GetSelectedDeviceId();
-
-            if (selectedDeviceId == null)
-            {
-                button_Open.Enabled = false;
-                button_Open.Text = Localization.OpenCaption;
-                return;
-            }
-
-            if (!audioPlaybackConnections.ContainsKey(selectedDeviceId))
-            {
-                button_Open.Enabled = false;
-                button_Open.Text = Localization.OpenCaption;
-                return;
-            }
-
-            button_Open.Enabled = true;
-            button_Open.Text = currentOpenedDeviceId == selectedDeviceId ? GetResyncCaption() : Localization.OpenCaption;
-        }
-
-        private void UpdateConnectButtonState()
-        {
-            if (InvokeRequired)
-            {
-                BeginInvoke(new Action(UpdateConnectButtonState));
-                return;
-            }
-
-            var selectedDeviceId = GetSelectedDeviceId();
-
-            if (selectedDeviceId == null)
-            {
-                button_Connect.Enabled = false;
-                button_Connect.Text = Localization.ConnectCaption;
-                return;
-            }
-
-            bool anyDeviceConnected = audioPlaybackConnections.Count > 0;
-            bool selectedAlreadyConnected = audioPlaybackConnections.ContainsKey(selectedDeviceId);
-
-            if (selectedAlreadyConnected)
-            {
-                button_Connect.Enabled = true;
-                button_Connect.Text = Localization.DisconnectCaption;
-                return;
-            }
-
-            // すでに何か1台でも Connect 済みなら、他は Connect 不可
-            button_Connect.Enabled = !anyDeviceConnected;
-            button_Connect.Text = Localization.ConnectCaption;
+            string? id = GetSelectedDeviceId();
+            bool prepared = id != null && audioPlaybackConnections.ContainsKey(id);
+            button_Open.Enabled = !playbackBusy && prepared;
+            button_Open.Text = prepared && currentOpenedDeviceId == id ? GetResyncCaption() : Localization.OpenCaption;
+            button_Connect.Enabled = !playbackBusy && id != null && (prepared || audioPlaybackConnections.Count == 0);
+            button_Connect.Text = prepared ? Localization.DisconnectCaption : Localization.ConnectCaption;
+            toolStripButton_Settings.Enabled = !playbackBusy && !audioDiagnosticsMode;
+            toolStripButton_Refresh.Enabled = !playbackBusy;
+            toolStripButton_Remove.Enabled = !playbackBusy;
+            UpdateActionButtonStyle();
         }
 
         private void UpdateTrayMenuState()
@@ -1004,18 +1005,14 @@ namespace BTPlayer
 
             var selectedDeviceId = GetSelectedDeviceId();
             bool hasSelection = selectedDeviceId != null;
-            bool hasConnection = hasSelection && selectedDeviceId != null && audioPlaybackConnections.ContainsKey(selectedDeviceId);
-            bool isOpened = hasSelection && selectedDeviceId != null && currentOpenedDeviceId == selectedDeviceId;
+            bool hasConnection = selectedDeviceId != null && audioPlaybackConnections.ContainsKey(selectedDeviceId);
+            bool isOpened = hasSelection && currentOpenedDeviceId == selectedDeviceId;
             bool anyDeviceConnected = audioPlaybackConnections.Count > 0;
 
             string selectedDeviceName = TrimMenuDeviceName(GetSelectedDeviceDisplayName());
             string connectedDeviceName = TrimMenuDeviceName(GetCurrentConnectedDeviceName());
 
             string connectSuffix = string.IsNullOrWhiteSpace(selectedDeviceName)
-                ? string.Empty
-                : $"    [{selectedDeviceName}]";
-
-            string openSuffix = string.IsNullOrWhiteSpace(selectedDeviceName)
                 ? string.Empty
                 : $"    [{selectedDeviceName}]";
 
@@ -1026,20 +1023,20 @@ namespace BTPlayer
             if (trayConnectMenuItem != null)
             {
                 trayConnectMenuItem.Text = Localization.ConnectCaption + connectSuffix;
-                trayConnectMenuItem.Enabled = hasSelection && !anyDeviceConnected;
+                trayConnectMenuItem.Enabled = !playbackBusy && hasSelection && !anyDeviceConnected;
                 trayConnectMenuItem.ForeColor = Color.SeaGreen;
             }
 
             if (trayOpenMenuItem != null)
             {
-                trayOpenMenuItem.Text = (isOpened ? GetResyncCaption() : Localization.OpenCaption) + openSuffix;
-                trayOpenMenuItem.Enabled = hasConnection;
+                trayOpenMenuItem.Text = (isOpened ? GetResyncCaption() : Localization.OpenCaption) + connectSuffix;
+                trayOpenMenuItem.Enabled = !playbackBusy && hasConnection;
             }
 
             if (trayDisconnectMenuItem != null)
             {
                 trayDisconnectMenuItem.Text = Localization.DisconnectCaption + disconnectSuffix;
-                trayDisconnectMenuItem.Enabled = !string.IsNullOrWhiteSpace(currentOpenedDeviceId);
+                trayDisconnectMenuItem.Enabled = !playbackBusy && anyDeviceConnected;
             }
         }
 
@@ -1131,6 +1128,15 @@ namespace BTPlayer
             }
         }
 
+        private void RefreshConnectionUi()
+        {
+            if (isClosing || IsDisposed) return;
+            UpdateActionButtons();
+            UpdateTrayMenuState();
+            RefreshDeviceRowAppearance();
+            UpdateTrayTooltip();
+        }
+
         private void UpdateUiFromSelection()
         {
             if (InvokeRequired)
@@ -1141,65 +1147,30 @@ namespace BTPlayer
 
             string? selectedId = GetSelectedDeviceId();
 
-            if (!suppressSelectionPersistence && audioPlaybackConnections.Count == 0)
+            if (selectedId != null && !isClosing && !playbackBusy && !suppressSelectionPersistence &&
+                audioPlaybackConnections.Count == 0 && pendingRestoreDeviceId == null && lastPersistedDeviceId != selectedId)
             {
-                lastSelectedDeviceId = selectedId ?? lastSelectedDeviceId;
+                lastSelectedDeviceId = selectedId;
                 SaveLastSelectedDevice();
             }
 
-            UpdateOpenButtonState();
-            UpdateConnectButtonState();
-            UpdateTrayMenuState();
-            RefreshDeviceRowAppearance();
-            UpdateTrayTooltip();
-            UpdateActionButtonStyle();
+            RefreshConnectionUi();
         }
 
         // Get系ヘルパー
 
-        private string? GetSelectedDeviceId()
+        private string? GetSelectedDeviceId() => GetSelectedDeviceInformation()?.Id;
+
+        private DeviceInformation? GetSelectedDeviceInformation() =>
+            dataGridView_Device.SelectedRows.Count > 0
+                ? dataGridView_Device.SelectedRows[0].Tag as DeviceInformation
+                : null;
+
+        private static string SettingsPath(string fileName, bool forWrite = false)
         {
-            if (dataGridView_Device.SelectedRows.Count == 0)
-            {
-                return null;
-            }
-
-            if (dataGridView_Device.SelectedRows[0].Tag is DeviceInformation deviceInfo)
-            {
-                return deviceInfo.Id;
-            }
-
-            return null;
-        }
-
-        private DeviceInformation? GetSelectedDeviceInformation()
-        {
-            if (dataGridView_Device.SelectedRows.Count == 0)
-            {
-                return null;
-            }
-
-            return dataGridView_Device.SelectedRows[0].Tag as DeviceInformation;
-        }
-
-        private static string GetSettingsFilePath()
-        {
-            string dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "BTPlayer");
-
-            Directory.CreateDirectory(dir);
-            return Path.Combine(dir, SettingsFileName);
-        }
-
-        private static string GetAppSettingsFilePath()
-        {
-            string dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "BTPlayer");
-
-            Directory.CreateDirectory(dir);
-            return Path.Combine(dir, AppSettingsFileName);
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BTPlayer");
+            if (forWrite) Directory.CreateDirectory(dir);
+            return Path.Combine(dir, fileName);
         }
 
         private static string GetUiText(string english, string japanese)
@@ -1221,8 +1192,8 @@ namespace BTPlayer
 
         private string GetCurrentConnectedDeviceName()
         {
-            if (!string.IsNullOrWhiteSpace(currentOpenedDeviceId) &&
-                devices.TryGetValue(currentOpenedDeviceId, out var openedDevice))
+            string? deviceId = currentOpenedDeviceId ?? audioPlaybackConnections.Keys.FirstOrDefault();
+            if (deviceId != null && devices.TryGetValue(deviceId, out var openedDevice))
             {
                 return string.IsNullOrWhiteSpace(openedDevice.Name)
                     ? Localization.NoNameCaption
@@ -1245,6 +1216,11 @@ namespace BTPlayer
 
         private void SaveLastSelectedDevice()
         {
+            if (audioDiagnosticsMode)
+            {
+                return;
+            }
+
             try
             {
                 string? selectedDeviceId = GetSelectedDeviceId();
@@ -1253,7 +1229,11 @@ namespace BTPlayer
                     lastSelectedDeviceId = selectedDeviceId;
                 }
 
-                File.WriteAllText(GetSettingsFilePath(), lastSelectedDeviceId ?? string.Empty);
+                if (lastSelectedDeviceId != null && lastPersistedDeviceId != lastSelectedDeviceId)
+                {
+                    File.WriteAllText(SettingsPath(SettingsFileName, forWrite: true), lastSelectedDeviceId);
+                    lastPersistedDeviceId = lastSelectedDeviceId;
+                }
             }
             catch (Exception ex)
             {
@@ -1265,13 +1245,13 @@ namespace BTPlayer
         {
             try
             {
-                string path = GetSettingsFilePath();
+                string path = SettingsPath(SettingsFileName);
                 if (File.Exists(path))
                 {
                     string value = File.ReadAllText(path).Trim();
                     if (!string.IsNullOrWhiteSpace(value))
                     {
-                        lastSelectedDeviceId = value;
+                        lastSelectedDeviceId = lastPersistedDeviceId = value;
                         pendingRestoreDeviceId = value;
                         Log("Loaded last selected device.");
                     }
@@ -1283,148 +1263,12 @@ namespace BTPlayer
             }
         }
 
-        /// <summary>
-        /// 選択復元
-        /// </summary>
-        private void TryRestoreLastSelection()
-        {
-            if (InvokeRequired)
-            {
-                BeginInvoke(new Action(TryRestoreLastSelection));
-                return;
-            }
-
-            EnsureDeviceSelection();
-        }
-
-        private async Task ConnectSelectedDeviceAsync()
-        {
-            var selectedDeviceId = GetSelectedDeviceId();
-            if (selectedDeviceId == null)
-            {
-                MessageBox.Show(Localization.DeviceSelectionCaption);
-                return;
-            }
-
-            await audioConnectionLock.WaitAsync();
-            try
-            {
-                // すでに別のデバイスが Connect 済みなら拒否
-                if (audioPlaybackConnections.Count > 0 && !audioPlaybackConnections.ContainsKey(selectedDeviceId))
-                {
-                    MessageBox.Show(Localization.DeviceAlreadyConnectCaption);
-                    Log("Connect blocked: another device is already connected.");
-                    return;
-                }
-
-                if (audioPlaybackConnections.ContainsKey(selectedDeviceId))
-                {
-                    SetConnectionState(Localization.ConnectionReadyCaption);
-                    SetDeviceRowState(selectedDeviceId, Localization.ConnectionReadyCaption);
-                    Log("Already connected: " + GetDeviceDisplayName(selectedDeviceId));
-
-                    UpdateOpenButtonState();
-                    UpdateConnectButtonState();
-                    UpdateTrayMenuState();
-                    RefreshDeviceRowAppearance();
-                    UpdateTrayTooltip();
-                    UpdateActionButtonStyle();
-                    return;
-                }
-
-                var playbackConnection = AudioPlaybackConnection.TryCreateFromId(selectedDeviceId);
-                if (playbackConnection == null)
-                {
-                    MessageBox.Show(Localization.AudioPlaybackConnectionError);
-                    Log("TryCreateFromId failed.");
-                    return;
-                }
-
-                playbackConnection.StateChanged += AudioPlaybackConnection_ConnectionStateChanged;
-                audioPlaybackConnections[selectedDeviceId] = playbackConnection;
-
-                try
-                {
-                    PauseDeviceWatcherForAudioConnection();
-                    Log("Connecting: " + GetDeviceDisplayName(selectedDeviceId));
-                    await playbackConnection.StartAsync();
-
-                    SetConnectionState(Localization.ConnectionReadyCaption);
-                    SetDeviceRowState(selectedDeviceId, Localization.ConnectionReadyCaption);
-                    ResetInactiveFailureStates();
-                    Log("Connect succeeded: " + GetDeviceDisplayName(selectedDeviceId));
-
-                    if (autoPlayOnDeviceConnected)
-                    {
-                        await OpenConnectedDeviceAsync(selectedDeviceId, playbackConnection, showErrorMessage: false);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    playbackConnection.StateChanged -= AudioPlaybackConnection_ConnectionStateChanged;
-                    DisposePlaybackConnection(playbackConnection, GetUiText("Connect failed", "接続失敗"));
-                    audioPlaybackConnections.Remove(selectedDeviceId);
-
-                    SetConnectionState(Localization.ConnectionDisconectCaption);
-                    SetDeviceRowState(selectedDeviceId, Localization.ErrorCaption);
-                    Log("Connect failed: " + ex.Message);
-                    MessageBox.Show(string.Format(Localization.StartAsyncError, ex.Message));
-                    ResumeDeviceWatcherIfIdle();
-                }
-
-                UpdateOpenButtonState();
-                UpdateConnectButtonState();
-                UpdateTrayMenuState();
-                RefreshDeviceRowAppearance();
-                UpdateTrayTooltip();
-                UpdateActionButtonStyle();
-            }
-            finally
-            {
-                audioConnectionLock.Release();
-            }
-        }
-
         private void LoadAppSettings()
         {
             try
             {
-                string path = GetAppSettingsFilePath();
-                if (!File.Exists(path))
-                {
-                    return;
-                }
-
-                foreach (string line in File.ReadAllLines(path))
-                {
-                    string trimmedLine = line.Trim();
-                    if (trimmedLine.Length == 0 || trimmedLine.StartsWith("#", StringComparison.Ordinal))
-                    {
-                        continue;
-                    }
-
-                    int separatorIndex = trimmedLine.IndexOf('=');
-                    if (separatorIndex <= 0)
-                    {
-                        continue;
-                    }
-
-                    string key = trimmedLine[..separatorIndex].Trim();
-                    string value = trimmedLine[(separatorIndex + 1)..].Trim();
-
-                    if (key.Equals("AutoPlayOnDeviceConnected", StringComparison.OrdinalIgnoreCase) &&
-                        bool.TryParse(value, out bool parsedValue))
-                    {
-                        autoPlayOnDeviceConnected = parsedValue;
-                    }
-                    else if (key.Equals("CompatibilityReopenOnOpen", StringComparison.OrdinalIgnoreCase) &&
-                             bool.TryParse(value, out parsedValue))
-                    {
-                        compatibilityReopenOnOpen = parsedValue;
-                    }
-                }
-
-                Log("Loaded app settings.");
+                string path = SettingsPath(AppSettingsFileName);
+                if (File.Exists(path)) settings = PlaybackSettings.Parse(File.ReadLines(path));
             }
             catch (Exception ex)
             {
@@ -1432,15 +1276,52 @@ namespace BTPlayer
             }
         }
 
-        private void SaveAppSettings()
+        private void ToolStripButton_Latency_Click(object? sender, EventArgs e)
         {
+            if (latencyWindow != null)
+            {
+                latencyWindow.Activate();
+                return;
+            }
+
+            string title = GetUiText("Measure latency", "遅延測定");
+            latencyWindow = new FormLatency(value => toolStripButton_Latency.Text = value ?? title)
+            {
+                OpenSource = () => currentOpenedDeviceId
+            };
+            latencyWindow.FormClosed += (_, _) =>
+            {
+                latencyWindow = null;
+                toolStripButton_Latency.Text = title;
+            };
+            latencyWindow.SetConnected(currentOpenedDeviceId != null && transientClosedAt == null);
+            latencyWindow.Show(this);
+        }
+
+        private void ToolStripButton_Settings_Click(object sender, EventArgs e)
+        {
+            if (audioDiagnosticsMode) return;
+            using var dialog = new FormSettings(settings);
+            if (dialog.ShowDialog(this) != DialogResult.OK || isClosing) return;
+
+            var previous = settings;
+            settings = dialog.GetSettings();
+            if (previous.PrioritizeAudioWithXbox != settings.PrioritizeAudioWithXbox) UpdateXboxPriority();
+            UpdatePeriodDisplay();
+            if (currentOpenedDeviceId is string id &&
+                (previous.LowLatency != settings.LowLatency ||
+                 previous.CompatibilityReopenOnOpen != settings.CompatibilityReopenOnOpen))
+            {
+                CancelOpenWarmupRefreshes(id);
+                CancelCompatibilityReopen(id);
+            }
+            if (previous.LowLatency != settings.LowLatency || previous.KeepUsbOutputReady != settings.KeepUsbOutputReady)
+                UpdateOutputMode();
+
             try
             {
-                string settingsText =
-                    "AutoPlayOnDeviceConnected=" + autoPlayOnDeviceConnected + Environment.NewLine +
-                    "CompatibilityReopenOnOpen=" + compatibilityReopenOnOpen + Environment.NewLine;
-
-                File.WriteAllText(GetAppSettingsFilePath(), settingsText);
+                File.WriteAllLines(SettingsPath(AppSettingsFileName, forWrite: true), settings.ToLines());
+                Log($"Settings saved. Auto open: {settings.AutoPlayOnDeviceConnected}, compatibility: {settings.CompatibilityReopenOnOpen}, low latency: {settings.LowLatency}, keep USB ready: {settings.KeepUsbOutputReady}");
             }
             catch (Exception ex)
             {
@@ -1471,284 +1352,10 @@ namespace BTPlayer
                 string state = Convert.ToString(row.Cells["colState"].Value) ?? string.Empty;
                 if (state == Localization.ConnectionConnectCaption)
                 {
-                    if (audioPlaybackConnections.ContainsKey(info.Id))
-                    {
-                        SetDeviceRowState(info.Id, Localization.ConnectionReadyCaption);
-                    }
-                    else
-                    {
-                        SetDeviceRowState(info.Id, Localization.ConnectionDisconectCaption);
-                    }
+                    row.Cells["colState"].Value = audioPlaybackConnections.ContainsKey(info.Id)
+                        ? Localization.ConnectionReadyCaption
+                        : Localization.ConnectionDisconectCaption;
                 }
-            }
-        }
-
-        private async Task OpenConnectedDeviceAsync(
-            string selectedDeviceId,
-            AudioPlaybackConnection selectedConnection,
-            bool showErrorMessage,
-            bool allowCompatibilityReopen = true,
-            bool forceWarmupRefreshes = false)
-        {
-            try
-            {
-                PauseDeviceWatcherForAudioConnection();
-                Log("Opening: " + GetDeviceDisplayName(selectedDeviceId));
-                var result = await selectedConnection.OpenAsync();
-
-                if (result.Status == AudioPlaybackConnectionOpenResultStatus.Success)
-                {
-                    CancelTransientOpenRefreshes(selectedDeviceId);
-
-                    // 他のデバイスが誤って Connected 表示のまま残らないように整理
-                    ClearOtherConnectedStates(selectedDeviceId);
-
-                    currentOpenedDeviceId = selectedDeviceId;
-                    ApplyPlaybackRuntimeSettings();
-                    SetConnectionState(Localization.ConnectionConnectCaption);
-                    SetDeviceRowState(selectedDeviceId, Localization.ConnectionConnectCaption);
-                    RemovePlaybackControlFocus();
-                    ResetInactiveFailureStates();
-                    Log("Open succeeded: " + GetDeviceDisplayName(selectedDeviceId));
-                    ScheduleInitialOpenWarmupRefreshes(
-                        selectedDeviceId,
-                        selectedConnection,
-                        forceWarmupRefreshes || ShouldUseCompatibilityOpenRefresh(selectedDeviceId));
-
-                    if (allowCompatibilityReopen)
-                    {
-                        ScheduleCompatibilityReopenIfNeeded(selectedDeviceId, selectedConnection);
-                    }
-                }
-                else
-                {
-                    Log("Open failed: " + result.Status);
-
-                    // 失敗した接続は残さず破棄
-                    CancelPendingCloseConfirmation(selectedDeviceId);
-                    CancelOpenWarmupRefreshes(selectedDeviceId);
-                    CancelCompatibilityReopen(selectedDeviceId);
-                    CancelTransientOpenRefreshes(selectedDeviceId);
-                    selectedConnection.StateChanged -= AudioPlaybackConnection_ConnectionStateChanged;
-                    DisposePlaybackConnection(selectedConnection, GetUiText("Open failed", "Open失敗"));
-                    audioPlaybackConnections.Remove(selectedDeviceId);
-
-                    if (currentOpenedDeviceId == selectedDeviceId)
-                    {
-                        currentOpenedDeviceId = null;
-                    }
-
-                    RestorePlaybackRuntimeSettingsIfIdle();
-                    SetConnectionState(Localization.OpenFailedCaption + ": " + result.Status);
-                    SetDeviceRowState(selectedDeviceId, Localization.OpenFailedCaption);
-                    ResumeDeviceWatcherIfIdle();
-                }
-            }
-            catch (Exception ex)
-            {
-                try
-                {
-                    CancelPendingCloseConfirmation(selectedDeviceId);
-                    CancelOpenWarmupRefreshes(selectedDeviceId);
-                    CancelCompatibilityReopen(selectedDeviceId);
-                    CancelTransientOpenRefreshes(selectedDeviceId);
-                    selectedConnection.StateChanged -= AudioPlaybackConnection_ConnectionStateChanged;
-                    DisposePlaybackConnection(selectedConnection, GetUiText("Open failed", "Open失敗"));
-                    audioPlaybackConnections.Remove(selectedDeviceId);
-                }
-                catch
-                {
-                }
-
-                if (currentOpenedDeviceId == selectedDeviceId)
-                {
-                    currentOpenedDeviceId = null;
-                }
-
-                RestorePlaybackRuntimeSettingsIfIdle();
-                SetConnectionState(Localization.ConnectionDisconectCaption);
-                SetDeviceRowState(selectedDeviceId, Localization.ErrorCaption);
-                Log("Open failed: " + ex.Message);
-
-                if (showErrorMessage)
-                {
-                    MessageBox.Show(string.Format(Localization.OpenAsyncError, ex.Message));
-                }
-
-                ResumeDeviceWatcherIfIdle();
-            }
-        }
-
-        /// <summary>
-        /// デバイスオープン
-        /// </summary>
-        /// <returns>なし</returns>
-        private async Task OpenSelectedDeviceAsync()
-        {
-            var selectedDeviceId = GetSelectedDeviceId();
-            if (selectedDeviceId == null)
-            {
-                MessageBox.Show(Localization.DeviceSelectionCaption);
-                return;
-            }
-
-            await audioConnectionLock.WaitAsync();
-            try
-            {
-                if (!audioPlaybackConnections.TryGetValue(selectedDeviceId, out var selectedConnection))
-                {
-                    MessageBox.Show(Localization.FirstConnectCaption);
-                    return;
-                }
-
-                await OpenConnectedDeviceAsync(selectedDeviceId, selectedConnection, showErrorMessage: true);
-
-                UpdateOpenButtonState();
-                UpdateConnectButtonState();
-                UpdateTrayMenuState();
-                RefreshDeviceRowAppearance();
-                UpdateTrayTooltip();
-                UpdateActionButtonStyle();
-            }
-            finally
-            {
-                audioConnectionLock.Release();
-            }
-        }
-
-        private async Task OpenOrResyncSelectedDeviceAsync()
-        {
-            var selectedDeviceId = GetSelectedDeviceId();
-            if (selectedDeviceId == null)
-            {
-                MessageBox.Show(Localization.DeviceSelectionCaption);
-                return;
-            }
-
-            if (currentOpenedDeviceId == selectedDeviceId)
-            {
-                await ResyncSelectedDeviceAsync();
-                return;
-            }
-
-            await OpenSelectedDeviceAsync();
-        }
-
-        private async Task ResyncSelectedDeviceAsync()
-        {
-            var selectedDeviceId = GetSelectedDeviceId();
-            if (selectedDeviceId == null)
-            {
-                MessageBox.Show(Localization.DeviceSelectionCaption);
-                return;
-            }
-
-            await audioConnectionLock.WaitAsync();
-            try
-            {
-                if (!audioPlaybackConnections.TryGetValue(selectedDeviceId, out var selectedConnection))
-                {
-                    MessageBox.Show(Localization.FirstConnectCaption);
-                    return;
-                }
-
-                if (currentOpenedDeviceId != selectedDeviceId)
-                {
-                    await OpenConnectedDeviceAsync(selectedDeviceId, selectedConnection, showErrorMessage: true);
-                }
-                else
-                {
-                    await RecreatePlaybackConnectionAsync(
-                        selectedDeviceId,
-                        selectedConnection,
-                        GetUiText("Manual resync", "手動再同期"),
-                        showErrorMessage: true,
-                        cancelPendingCompatibilityReopen: true,
-                        CancellationToken.None);
-                }
-
-                UpdateOpenButtonState();
-                UpdateConnectButtonState();
-                UpdateTrayMenuState();
-                RefreshDeviceRowAppearance();
-                UpdateTrayTooltip();
-                UpdateActionButtonStyle();
-            }
-            finally
-            {
-                audioConnectionLock.Release();
-            }
-        }
-
-        private async Task DisconnectSelectedDeviceAsync()
-        {
-            var selectedDeviceId = GetSelectedDeviceId();
-            if (selectedDeviceId == null)
-            {
-                MessageBox.Show(Localization.DeviceSelectionCaption);
-                return;
-            }
-
-            await audioConnectionLock.WaitAsync();
-            try
-            {
-                if (!audioPlaybackConnections.TryGetValue(selectedDeviceId, out var selectedConnection))
-                {
-                    SetConnectionState(Localization.ConnectionDisconectCaption);
-                    SetDeviceRowState(selectedDeviceId, Localization.ConnectionDisconectCaption);
-
-                    UpdateOpenButtonState();
-                    UpdateConnectButtonState();
-                    UpdateTrayMenuState();
-                    RefreshDeviceRowAppearance();
-                    UpdateTrayTooltip();
-                    UpdateActionButtonStyle();
-                    return;
-                }
-
-                try
-                {
-                    Log("Disconnecting: " + GetDeviceDisplayName(selectedDeviceId));
-
-                    CancelPendingCloseConfirmation(selectedDeviceId);
-                    CancelOpenWarmupRefreshes(selectedDeviceId);
-                    CancelCompatibilityReopen(selectedDeviceId);
-                    CancelTransientOpenRefreshes(selectedDeviceId);
-                    selectedConnection.StateChanged -= AudioPlaybackConnection_ConnectionStateChanged;
-                    DisposePlaybackConnection(selectedConnection, GetUiText("Disconnect", "切断"));
-                    audioPlaybackConnections.Remove(selectedDeviceId);
-
-                    if (currentOpenedDeviceId == selectedDeviceId)
-                    {
-                        currentOpenedDeviceId = null;
-                    }
-
-                    RestorePlaybackRuntimeSettingsIfIdle();
-                    SetConnectionState(Localization.ConnectionDisconectCaption);
-                    SetDeviceRowState(selectedDeviceId, Localization.ConnectionDisconectCaption);
-                    Log("Disconnect succeeded: " + GetDeviceDisplayName(selectedDeviceId));
-                }
-                catch (Exception ex)
-                {
-                    SetConnectionState(Localization.ErrorCaption);
-                    SetDeviceRowState(selectedDeviceId, Localization.ErrorCaption);
-                    Log("Disconnect failed: " + ex.Message);
-                    MessageBox.Show(string.Format(Localization.DisconnectError, ex.Message));
-                }
-
-                UpdateOpenButtonState();
-                UpdateConnectButtonState();
-                UpdateTrayMenuState();
-                RefreshDeviceRowAppearance();
-                UpdateTrayTooltip();
-                UpdateActionButtonStyle();
-                ResumeDeviceWatcherIfIdle();
-
-                await Task.CompletedTask;
-            }
-            finally
-            {
-                audioConnectionLock.Release();
             }
         }
 
@@ -1756,7 +1363,12 @@ namespace BTPlayer
         {
             if (InvokeRequired)
             {
-                BeginInvoke(new Action(() => DeviceWatcher_Added(sender, deviceInfo)));
+                PostDeviceEvent(() => DeviceWatcher_Added(sender, deviceInfo));
+                return;
+            }
+
+            if (isClosing || IsDisposed || !ReferenceEquals(sender, deviceWatcher))
+            {
                 return;
             }
 
@@ -1800,17 +1412,19 @@ namespace BTPlayer
 
             Log("Device detected: " + name);
             EnsureDeviceSelection();
-            RefreshDeviceRowAppearance();
-            UpdateTrayTooltip();
             AdjustDeviceGridColumnWidths();
-            UpdateActionButtonStyle();
         }
 
         private void DeviceWatcher_Updated(DeviceWatcher sender, DeviceInformationUpdate update)
         {
             if (InvokeRequired)
             {
-                BeginInvoke(new Action(() => DeviceWatcher_Updated(sender, update)));
+                PostDeviceEvent(() => DeviceWatcher_Updated(sender, update));
+                return;
+            }
+
+            if (isClosing || IsDisposed || !ReferenceEquals(sender, deviceWatcher))
+            {
                 return;
             }
 
@@ -1842,7 +1456,12 @@ namespace BTPlayer
         {
             if (InvokeRequired)
             {
-                BeginInvoke(new Action(() => DeviceWatcher_Removed(sender, update)));
+                PostDeviceEvent(() => DeviceWatcher_Removed(sender, update));
+                return;
+            }
+
+            if (isClosing || IsDisposed || !ReferenceEquals(sender, deviceWatcher))
+            {
                 return;
             }
 
@@ -1872,27 +1491,7 @@ namespace BTPlayer
                 Log("Device removed: " + removedName);
             }
 
-            if (audioPlaybackConnections.TryGetValue(update.Id, out var connection))
-            {
-                connection.StateChanged -= AudioPlaybackConnection_ConnectionStateChanged;
-                CancelCompatibilityReopen(update.Id);
-                CancelTransientOpenRefreshes(update.Id);
-                DisposePlaybackConnection(connection, GetUiText("Device removed", "デバイス削除"));
-                audioPlaybackConnections.Remove(update.Id);
-            }
-
-            if (currentOpenedDeviceId == update.Id)
-            {
-                currentOpenedDeviceId = null;
-                SetConnectionState(Localization.ConnectionDisconectCaption);
-            }
-
-            UpdateOpenButtonState();
-            UpdateConnectButtonState();
-            UpdateTrayMenuState();
-            RefreshDeviceRowAppearance();
-            UpdateTrayTooltip();
-            UpdateActionButtonStyle();
+            RefreshConnectionUi();
             AdjustDeviceGridColumnWidths();
         }
 
@@ -1905,7 +1504,12 @@ namespace BTPlayer
         {
             if (InvokeRequired)
             {
-                BeginInvoke(new Action(() => AudioPlaybackConnection_ConnectionStateChanged(sender, args)));
+                PostDeviceEvent(() => AudioPlaybackConnection_ConnectionStateChanged(sender, args));
+                return;
+            }
+
+            if (isClosing || IsDisposed)
+            {
                 return;
             }
 
@@ -1920,68 +1524,51 @@ namespace BTPlayer
                 }
             }
 
-            if (sender.State == AudioPlaybackConnectionState.Opened)
+            // An old connection can still have a notification queued after resync.
+            if (matchedDeviceId == null)
             {
-                if (matchedDeviceId != null)
-                {
-                    bool recoveredFromPendingClose = CancelPendingCloseConfirmation(matchedDeviceId);
-                    CancelTransientOpenRefreshes(matchedDeviceId);
-
-                    if (recoveredFromPendingClose && currentOpenedDeviceId == matchedDeviceId)
-                    {
-                        return;
-                    }
-
-                    ClearOtherConnectedStates(matchedDeviceId);
-
-                    currentOpenedDeviceId = matchedDeviceId;
-                    ApplyPlaybackRuntimeSettings();
-                    SetDeviceRowState(matchedDeviceId, Localization.ConnectionConnectCaption);
-                    RemovePlaybackControlFocus();
-                    Log("State changed: Connected - " + GetDeviceDisplayName(matchedDeviceId));
-                }
-
-                SetConnectionState(Localization.ConnectionConnectCaption);
+                return;
             }
-            else if (sender.State == AudioPlaybackConnectionState.Closed)
-            {
-                if (matchedDeviceId != null)
-                {
-                    if (currentOpenedDeviceId == matchedDeviceId)
-                    {
-                        ScheduleTransientOpenRefreshes(sender, matchedDeviceId);
-                    }
 
-                    ScheduleCloseConfirmation(sender, matchedDeviceId);
+            AudioPlaybackConnectionState state = sender.State;
+            if (state == AudioPlaybackConnectionState.Opened)
+            {
+                bool alreadyOpen = currentOpenedDeviceId == matchedDeviceId;
+                MarkOpened(matchedDeviceId);
+                if (alreadyOpen) return;
+            }
+            else if (state == AudioPlaybackConnectionState.Closed)
+            {
+                latencyWindow?.SetConnected(false);
+                if (audioDiagnosticsMode)
+                {
+                    Log("Audio diagnostics: Closed state observed; connection retained until manual action.");
                     return;
                 }
-                else
+
+                if (currentOpenedDeviceId == matchedDeviceId)
                 {
-                    SetConnectionState(Localization.ConnectionUnknownCaption);
+                    CancelOpenWarmupRefreshes(matchedDeviceId);
+                    CancelCompatibilityReopen(matchedDeviceId);
+                    LogTransientCloseDetected(matchedDeviceId);
+                    ScheduleTransientOpenRefreshes(sender, matchedDeviceId);
+                    ScheduleCloseConfirmation(sender, matchedDeviceId);
                 }
+                return;
             }
             else
             {
-                if (matchedDeviceId != null)
+                if (currentOpenedDeviceId == matchedDeviceId)
                 {
-                    if (currentOpenedDeviceId == matchedDeviceId)
-                    {
-                        return;
-                    }
-
-                    SetDeviceRowState(matchedDeviceId, Localization.ConnectionUnknownCaption);
-                    Log("State changed: Unknown - " + GetDeviceDisplayName(matchedDeviceId));
+                    return;
                 }
 
+                SetDeviceRowState(matchedDeviceId, Localization.ConnectionUnknownCaption);
+                Log("State changed: Unknown - " + GetDeviceDisplayName(matchedDeviceId));
                 SetConnectionState(Localization.ConnectionUnknownCaption);
             }
 
-            UpdateOpenButtonState();
-            UpdateConnectButtonState();
-            UpdateTrayMenuState();
-            RefreshDeviceRowAppearance();
-            UpdateTrayTooltip();
-            UpdateActionButtonStyle();
+            RefreshConnectionUi();
             ResumeDeviceWatcherIfIdle();
         }
 
@@ -1997,104 +1584,81 @@ namespace BTPlayer
             _ = ConfirmClosedStateAfterDelayAsync(connection, deviceId, cancellation);
         }
 
+        private void LogTransientCloseDetected(string deviceId)
+        {
+            transientClosedAt ??= Stopwatch.GetTimestamp();
+            if (lastCloseLog is long timestamp && Stopwatch.GetElapsedTime(timestamp) < TransientCloseLogInterval)
+                return;
+
+            lastCloseLog = Stopwatch.GetTimestamp();
+            Log("Transient closed state detected: " + GetDeviceDisplayName(deviceId) +
+                "; wireless controllers=" + connectedWirelessGamepadCount);
+        }
+
         private async Task ConfirmClosedStateAfterDelayAsync(
             AudioPlaybackConnection connection,
             string deviceId,
             CancellationTokenSource cancellation)
         {
+            CancellationToken token = cancellation.Token;
             try
             {
-                await Task.Delay(ClosedStateGracePeriodMs, cancellation.Token);
+                await playbackRecovery.RunAfterDelayAsync(
+                    TimeSpan.FromMilliseconds(ClosedStateGracePeriodMs),
+                    () => !isClosing && !IsDisposed &&
+                        pendingCloseConfirmations.TryGetValue(deviceId, out var pending) &&
+                        ReferenceEquals(pending, cancellation) &&
+                        audioPlaybackConnections.TryGetValue(deviceId, out var currentConnection) &&
+                        ReferenceEquals(currentConnection, connection) &&
+                        connection.State == AudioPlaybackConnectionState.Closed,
+                    () =>
+                    {
+                        ConfirmClosedState(deviceId);
+                        return Task.CompletedTask;
+                    },
+                    token);
             }
             catch (OperationCanceledException)
             {
-                return;
             }
-
-            if (IsDisposed)
+            catch (Exception ex)
             {
+                Log("Close confirmation failed: " + ex.Message);
+            }
+            finally
+            {
+                if (pendingCloseConfirmations.TryGetValue(deviceId, out var pending) &&
+                    ReferenceEquals(pending, cancellation))
+                {
+                    pendingCloseConfirmations.Remove(deviceId);
+                }
+
                 cancellation.Dispose();
-                return;
             }
-
-            if (InvokeRequired)
-            {
-                BeginInvoke(new Action(() => ConfirmClosedState(connection, deviceId, cancellation)));
-                return;
-            }
-
-            ConfirmClosedState(connection, deviceId, cancellation);
         }
 
-        private void ConfirmClosedState(
-            AudioPlaybackConnection connection,
-            string deviceId,
-            CancellationTokenSource cancellation)
+        private void ConfirmClosedState(string deviceId)
         {
-            if (!pendingCloseConfirmations.TryGetValue(deviceId, out var currentCancellation) ||
-                !ReferenceEquals(currentCancellation, cancellation))
-            {
-                cancellation.Dispose();
-                return;
-            }
-
-            pendingCloseConfirmations.Remove(deviceId);
-            cancellation.Dispose();
-
-            if (!audioPlaybackConnections.TryGetValue(deviceId, out var currentConnection) ||
-                !ReferenceEquals(currentConnection, connection))
-            {
-                return;
-            }
-
-            if (connection.State != AudioPlaybackConnectionState.Closed)
-            {
-                return;
-            }
-
-            connection.StateChanged -= AudioPlaybackConnection_ConnectionStateChanged;
-            CancelOpenWarmupRefreshes(deviceId);
-            CancelCompatibilityReopen(deviceId);
-            CancelTransientOpenRefreshes(deviceId);
-            audioPlaybackConnections.Remove(deviceId);
-            DisposePlaybackConnection(connection, GetUiText("Confirmed close", "切断確認"));
-
-            if (currentOpenedDeviceId == deviceId)
-            {
-                currentOpenedDeviceId = null;
-            }
-
-            RestorePlaybackRuntimeSettingsIfIdle();
+            ReleaseConnection(deviceId, "Confirmed close");
             SetDeviceRowState(deviceId, Localization.ConnectionDisconectCaption);
             SetConnectionState(Localization.ConnectionDisconectCaption);
             Log("State changed: Disconnected - " + GetDeviceDisplayName(deviceId));
 
-            UpdateOpenButtonState();
-            UpdateConnectButtonState();
-            UpdateTrayMenuState();
-            RefreshDeviceRowAppearance();
-            UpdateTrayTooltip();
-            UpdateActionButtonStyle();
+            RefreshConnectionUi();
             ResumeDeviceWatcherIfIdle();
         }
 
-        private bool CancelPendingCloseConfirmation(string deviceId)
+        private void CancelPendingCloseConfirmation(string deviceId)
         {
-            if (!pendingCloseConfirmations.Remove(deviceId, out var cancellation))
-            {
-                return false;
-            }
-
-            cancellation.Cancel();
-            cancellation.Dispose();
-            return true;
+            if (pendingCloseConfirmations.Remove(deviceId, out var cancellation))
+                cancellation.Cancel();
         }
 
         private void ScheduleTransientOpenRefreshes(
             AudioPlaybackConnection connection,
             string deviceId)
         {
-            if (pendingTransientOpenRefreshes.ContainsKey(deviceId))
+            if (audioDiagnosticsMode || pendingTransientOpenRefreshes.ContainsKey(deviceId))
             {
                 return;
             }
@@ -2113,40 +1677,40 @@ namespace BTPlayer
 
             try
             {
-                foreach (TimeSpan delay in TransientClosedRecoveryDelays)
-                {
-                    await Task.Delay(delay, token);
-                    await audioConnectionLock.WaitAsync(token);
-
-                    try
+                await playbackRecovery.RecoverAsync(
+                    playbackRecovery.BeginClose(settings.LowLatency, IsGamepadCoexistenceActive()),
+                    () => IsGamepadCoexistenceActive()
+                        ? ControllerRecoveryMinimumInterval
+                        : RecoveryMinimumInterval,
+                    () => !isClosing && !IsDisposed &&
+                        currentOpenedDeviceId == deviceId &&
+                        audioPlaybackConnections.TryGetValue(deviceId, out var currentConnection) &&
+                        ReferenceEquals(currentConnection, connection) &&
+                        connection.State == AudioPlaybackConnectionState.Closed,
+                    async () =>
                     {
-                        if (IsDisposed ||
-                            currentOpenedDeviceId != deviceId ||
-                            !audioPlaybackConnections.TryGetValue(deviceId, out var currentConnection) ||
-                            !ReferenceEquals(currentConnection, connection))
+                        Log("Transient audio recovery attempt: " + GetDeviceDisplayName(deviceId));
+                        try
                         {
-                            return;
+                            var result = await connection.OpenAsync();
+                            if (isClosing || token.IsCancellationRequested) return true;
+                            Log("Transient audio recovery result: " + result.Status + " - " + GetDeviceDisplayName(deviceId));
+                            if (connection.State == AudioPlaybackConnectionState.Opened)
+                            {
+                                MarkOpened(deviceId);
+                                return true;
+                            }
+                            // A system denial is terminal. Normal close confirmation still runs.
+                            return result.Status == AudioPlaybackConnectionOpenResultStatus.DeniedBySystem;
                         }
-
-                        if (connection.State == AudioPlaybackConnectionState.Opened)
+                        catch (System.Runtime.InteropServices.COMException ex) when (!isClosing && !token.IsCancellationRequested)
                         {
-                            return;
+                            Log($"Transient Open failed (0x{ex.HResult:X8}).");
+                            return false;
                         }
-
-                        var result = await connection.OpenAsync();
-                        if (result.Status == AudioPlaybackConnectionOpenResultStatus.Success)
-                        {
-                            Log("Transient audio recovery succeeded: " + GetDeviceDisplayName(deviceId));
-                            return;
-                        }
-
-                        Log("Transient audio recovery retry: " + result.Status + " - " + GetDeviceDisplayName(deviceId));
-                    }
-                    finally
-                    {
-                        audioConnectionLock.Release();
-                    }
-                }
+                    },
+                    token,
+                    () => IsGamepadCoexistenceActive() ? PlaybackRecovery.ControllerGrace : TimeSpan.Zero);
             }
             catch (OperationCanceledException)
             {
@@ -2161,8 +1725,9 @@ namespace BTPlayer
                     ReferenceEquals(currentCancellation, cancellation))
                 {
                     pendingTransientOpenRefreshes.Remove(deviceId);
-                    cancellation.Dispose();
                 }
+
+                cancellation.Dispose();
             }
         }
 
@@ -2174,68 +1739,85 @@ namespace BTPlayer
             }
 
             cancellation.Cancel();
-            cancellation.Dispose();
         }
 
-        private void ScheduleInitialOpenWarmupRefreshes(
-            string deviceId,
-            AudioPlaybackConnection connection,
-            bool forceWarmupRefreshes = false)
+        private void PrepareOutputOnPress(object? sender, MouseEventArgs e)
         {
-            if (initialOpenWarmupRefreshScheduled && !forceWarmupRefreshes)
-            {
-                return;
-            }
+            if (e.Button != MouseButtons.Left || playbackBusy || isClosing ||
+                !settings.ShouldPrewarm(audioDiagnosticsMode) || currentOpenedDeviceId != null) return;
+            if (sender == button_Connect && audioPlaybackConnections.Count != 0) return;
+            lowLatencyOutput.Prepare();
+        }
 
-            if (!forceWarmupRefreshes)
+        private void ScheduleCorrection(string deviceId, AudioPlaybackConnection connection, bool afterResync)
+        {
+            var correction = settings.GetCorrection(
+                GetDeviceDisplayName(deviceId), audioDiagnosticsMode, IsGamepadCoexistenceActive(), afterResync);
+            if (correction == OpenCorrection.None) return;
+            if (correction == OpenCorrection.InitialWarmup)
             {
+                if (initialOpenWarmupRefreshScheduled) return;
                 initialOpenWarmupRefreshScheduled = true;
             }
 
             CancelOpenWarmupRefreshes(deviceId);
-
-            var cancellation = new CancellationTokenSource();
-            pendingOpenWarmupRefreshes[deviceId] = cancellation;
-
-            TimeSpan[] refreshDelays = forceWarmupRefreshes
-                ? CompatibilityOpenRefreshDelays
-                : InitialOpenWarmupRefreshDelays;
-
-            foreach (TimeSpan delay in refreshDelays)
+            if (!settings.LowLatency || correction != OpenCorrection.Reconnect)
             {
-                _ = RefreshOpenAfterWarmupDelayAsync(deviceId, connection, delay, cancellation);
+                var cancellation = new CancellationTokenSource();
+                pendingOpenWarmupRefreshes[deviceId] = cancellation;
+                var delays = correction == OpenCorrection.InitialWarmup
+                    ? InitialOpenWarmupRefreshDelays
+                    : CompatibilityOpenRefreshDelays;
+                _ = RefreshOpenAfterWarmupDelaysAsync(deviceId, connection, delays, cancellation);
+            }
+
+            if (correction == OpenCorrection.Reconnect)
+            {
+                CancelCompatibilityReopen(deviceId);
+                var reopen = new CancellationTokenSource();
+                pendingCompatibilityReopens[deviceId] = reopen;
+                _ = ReopenForCompatibilityAfterDelayAsync(deviceId, connection, reopen);
             }
         }
 
-        private async Task RefreshOpenAfterWarmupDelayAsync(
+        private async Task RefreshOpenAfterWarmupDelaysAsync(
             string deviceId,
             AudioPlaybackConnection connection,
-            TimeSpan delay,
+            TimeSpan[] refreshDelays,
             CancellationTokenSource cancellation)
         {
+            CancellationToken token = cancellation.Token;
             try
             {
-                await Task.Delay(delay, cancellation.Token);
-                await audioConnectionLock.WaitAsync(cancellation.Token);
+                if (settings.LowLatency)
+                {
+                    // The compatibility preference describes silence, not an
+                    // instruction to reopen a healthy connection four times.
+                    if (!await WaitForQuietOutputAsync(refreshDelays[0], token)) return;
+                    refreshDelays = [TimeSpan.Zero];
+                }
+                TimeSpan previousDelay = TimeSpan.Zero;
+                foreach (TimeSpan delay in refreshDelays)
+                {
+                    // Keep gaps between calls even when a previous Open is slow.
+                    await playbackRecovery.RunAfterDelayAsync(
+                        delay - previousDelay,
+                        () => !isClosing && !IsDisposed && !playbackBusy && !IsGamepadCoexistenceActive() &&
+                            currentOpenedDeviceId == deviceId &&
+                            audioPlaybackConnections.TryGetValue(deviceId, out var currentConnection) &&
+                            ReferenceEquals(currentConnection, connection) &&
+                            connection.State == AudioPlaybackConnectionState.Opened,
+                        async () =>
+                        {
+                            var result = await connection.OpenAsync();
+                            Log("Initial open warm-up refresh: " + result.Status + " - " + GetDeviceDisplayName(deviceId));
+                        },
+                        token);
+                    previousDelay = delay;
+                }
             }
             catch (OperationCanceledException)
             {
-                return;
-            }
-
-            try
-            {
-                if (IsDisposed ||
-                    currentOpenedDeviceId != deviceId ||
-                    !audioPlaybackConnections.TryGetValue(deviceId, out var currentConnection) ||
-                    !ReferenceEquals(currentConnection, connection) ||
-                    connection.State != AudioPlaybackConnectionState.Opened)
-                {
-                    return;
-                }
-
-                var result = await connection.OpenAsync();
-                Log("Initial open warm-up refresh: " + result.Status + " - " + GetDeviceDisplayName(deviceId));
             }
             catch (Exception ex)
             {
@@ -2243,7 +1825,13 @@ namespace BTPlayer
             }
             finally
             {
-                audioConnectionLock.Release();
+                if (pendingOpenWarmupRefreshes.TryGetValue(deviceId, out var pending) &&
+                    ReferenceEquals(pending, cancellation))
+                {
+                    pendingOpenWarmupRefreshes.Remove(deviceId);
+                }
+
+                cancellation.Dispose();
             }
         }
 
@@ -2255,76 +1843,14 @@ namespace BTPlayer
             }
 
             cancellation.Cancel();
-            cancellation.Dispose();
         }
 
-        private void ScheduleCompatibilityReopenIfNeeded(string deviceId, AudioPlaybackConnection connection)
+        private async Task<bool> WaitForQuietOutputAsync(TimeSpan delay, CancellationToken token)
         {
-            if (!ShouldUseHardCompatibilityReopen(deviceId))
-            {
-                return;
-            }
-
-            CancelCompatibilityReopen(deviceId);
-
-            var cancellation = new CancellationTokenSource();
-            pendingCompatibilityReopens[deviceId] = cancellation;
-            _ = ReopenForCompatibilityAfterDelayAsync(deviceId, connection, cancellation);
-        }
-
-        private bool ShouldUseCompatibilityOpenRefresh(string deviceId)
-        {
-            string deviceName = GetDeviceDisplayName(deviceId);
-
-            if (compatibilityReopenOnOpen)
-            {
-                return true;
-            }
-
-            return IsAppleCompatibilityDeviceName(deviceName) ||
-                   IsHardCompatibilityDeviceName(deviceName);
-        }
-
-        private bool ShouldUseHardCompatibilityReopen(string deviceId)
-        {
-            string deviceName = GetDeviceDisplayName(deviceId);
-
-            if (IsAppleCompatibilityDeviceName(deviceName))
-            {
-                return false;
-            }
-
-            return compatibilityReopenOnOpen ||
-                   IsHardCompatibilityDeviceName(deviceName);
-        }
-
-        private static bool IsAppleCompatibilityDeviceName(string deviceName)
-        {
-            if (string.IsNullOrWhiteSpace(deviceName))
-            {
-                return false;
-            }
-
-            return deviceName.Contains("iPhone", StringComparison.OrdinalIgnoreCase) ||
-                   deviceName.Contains("iPad", StringComparison.OrdinalIgnoreCase) ||
-                   deviceName.Contains("iPod", StringComparison.OrdinalIgnoreCase) ||
-                   deviceName.Contains("iOS", StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static bool IsHardCompatibilityDeviceName(string deviceName)
-        {
-            if (string.IsNullOrWhiteSpace(deviceName))
-            {
-                return false;
-            }
-
-            return deviceName.Contains("XDP-20", StringComparison.OrdinalIgnoreCase) ||
-                   deviceName.Contains("XDP", StringComparison.OrdinalIgnoreCase) ||
-                   deviceName.Contains("DP-X", StringComparison.OrdinalIgnoreCase) ||
-                   deviceName.Contains("ONKYO", StringComparison.OrdinalIgnoreCase) ||
-                   deviceName.Contains("Pioneer", StringComparison.OrdinalIgnoreCase) ||
-                   deviceName.Contains("Digital Audio Player", StringComparison.OrdinalIgnoreCase) ||
-                   deviceName.Contains("DAP", StringComparison.OrdinalIgnoreCase);
+            bool quiet = await Task.Run(() => WindowsAudio.RemainedQuiet(delay, token), token);
+            token.ThrowIfCancellationRequested();
+            if (!quiet) Log("Audio output active. Skipped compatibility reopen.");
+            return quiet;
         }
 
         private async Task ReopenForCompatibilityAfterDelayAsync(
@@ -2332,36 +1858,44 @@ namespace BTPlayer
             AudioPlaybackConnection originalConnection,
             CancellationTokenSource cancellation)
         {
+            CancellationToken token = cancellation.Token;
             try
             {
-                await Task.Delay(CompatibilityReopenDelay, cancellation.Token);
-                await audioConnectionLock.WaitAsync(cancellation.Token);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-
-            try
-            {
-                if (IsDisposed ||
-                    currentOpenedDeviceId != deviceId ||
-                    !audioPlaybackConnections.TryGetValue(deviceId, out var currentConnection) ||
-                    !ReferenceEquals(currentConnection, originalConnection))
+                var delay = CompatibilityReopenDelay;
+                if (settings.LowLatency)
                 {
-                    return;
+                    if (!await WaitForQuietOutputAsync(delay, token)) return;
+                    delay = TimeSpan.Zero;
                 }
-
-                await RecreatePlaybackConnectionAsync(
-                    deviceId,
-                    originalConnection,
-                    GetUiText("Compatibility resync", "互換再同期"),
-                    showErrorMessage: false,
-                    cancelPendingCompatibilityReopen: false,
-                    cancellation.Token);
+                await playbackRecovery.RunAfterDelayAsync(
+                    delay,
+                    () => !isClosing && !IsDisposed && !playbackBusy && !IsGamepadCoexistenceActive() &&
+                        currentOpenedDeviceId == deviceId &&
+                        audioPlaybackConnections.TryGetValue(deviceId, out var currentConnection) &&
+                        ReferenceEquals(currentConnection, originalConnection) &&
+                        originalConnection.State == AudioPlaybackConnectionState.Opened,
+                    async () =>
+                    {
+                        // Once teardown starts, only shutdown may abort the replacement.
+                        pendingCompatibilityReopens.Remove(deviceId);
+                        playbackBusy = true;
+                        try
+                        {
+                            await ExecuteCommandAsync(PlaybackCommand.Resync, deviceId, automatic: true);
+                        }
+                        finally
+                        {
+                            FinishCommand();
+                        }
+                    },
+                    token);
             }
             catch (OperationCanceledException)
             {
+            }
+            catch (Exception ex)
+            {
+                Log("Compatibility resync failed: " + ex.Message);
             }
             finally
             {
@@ -2369,162 +1903,9 @@ namespace BTPlayer
                     ReferenceEquals(currentCancellation, cancellation))
                 {
                     pendingCompatibilityReopens.Remove(deviceId);
-                    cancellation.Dispose();
                 }
 
-                audioConnectionLock.Release();
-            }
-        }
-
-        private async Task<bool> RecreatePlaybackConnectionAsync(
-            string deviceId,
-            AudioPlaybackConnection originalConnection,
-            string operationLabel,
-            bool showErrorMessage,
-            bool cancelPendingCompatibilityReopen,
-            CancellationToken cancellationToken)
-        {
-            AudioPlaybackConnection? replacementConnection = null;
-
-            try
-            {
-                if (!audioPlaybackConnections.TryGetValue(deviceId, out var currentConnection) ||
-                    !ReferenceEquals(currentConnection, originalConnection))
-                {
-                    return false;
-                }
-
-                Log(operationLabel + " starting: " + GetDeviceDisplayName(deviceId));
-
-                CancelPendingCloseConfirmation(deviceId);
-                CancelOpenWarmupRefreshes(deviceId);
-                CancelTransientOpenRefreshes(deviceId);
-
-                if (cancelPendingCompatibilityReopen)
-                {
-                    CancelCompatibilityReopen(deviceId);
-                }
-
-                originalConnection.StateChanged -= AudioPlaybackConnection_ConnectionStateChanged;
-                audioPlaybackConnections.Remove(deviceId);
-                DisposePlaybackConnection(originalConnection, operationLabel);
-
-                if (currentOpenedDeviceId == deviceId)
-                {
-                    currentOpenedDeviceId = null;
-                }
-
-                SetConnectionState(GetResyncingCaption());
-                SetDeviceRowState(deviceId, Localization.ConnectionReadyCaption);
-                UpdateOpenButtonState();
-                UpdateConnectButtonState();
-                UpdateTrayMenuState();
-                RefreshDeviceRowAppearance();
-                UpdateTrayTooltip();
-                UpdateActionButtonStyle();
-
-                await Task.Delay(CompatibilityRestartPause, cancellationToken);
-
-                replacementConnection = AudioPlaybackConnection.TryCreateFromId(deviceId);
-                if (replacementConnection == null)
-                {
-                    SetConnectionState(Localization.ConnectionDisconectCaption);
-                    SetDeviceRowState(deviceId, Localization.ErrorCaption);
-                    RestorePlaybackRuntimeSettingsIfIdle();
-                    ResumeDeviceWatcherIfIdle();
-                    Log(operationLabel + " failed: TryCreateFromId returned null.");
-                    return false;
-                }
-
-                replacementConnection.StateChanged += AudioPlaybackConnection_ConnectionStateChanged;
-                audioPlaybackConnections[deviceId] = replacementConnection;
-
-                await replacementConnection.StartAsync();
-                SetConnectionState(Localization.ConnectionReadyCaption);
-                SetDeviceRowState(deviceId, Localization.ConnectionReadyCaption);
-
-                await Task.Delay(CompatibilityStartSettleDelay, cancellationToken);
-
-                await OpenConnectedDeviceAsync(
-                    deviceId,
-                    replacementConnection,
-                    showErrorMessage,
-                    allowCompatibilityReopen: false,
-                    forceWarmupRefreshes: true);
-
-                bool succeeded = currentOpenedDeviceId == deviceId;
-                if (succeeded)
-                {
-                    Log(operationLabel + " finished: " + GetDeviceDisplayName(deviceId));
-                }
-
-                UpdateOpenButtonState();
-                UpdateConnectButtonState();
-                UpdateTrayMenuState();
-                RefreshDeviceRowAppearance();
-                UpdateTrayTooltip();
-                UpdateActionButtonStyle();
-
-                return succeeded;
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                CleanupFailedReplacementConnection(deviceId, replacementConnection);
-
-                if (currentOpenedDeviceId == deviceId)
-                {
-                    currentOpenedDeviceId = null;
-                }
-
-                SetConnectionState(Localization.ConnectionDisconectCaption);
-                SetDeviceRowState(deviceId, Localization.ErrorCaption);
-                RestorePlaybackRuntimeSettingsIfIdle();
-                ResumeDeviceWatcherIfIdle();
-                Log(operationLabel + " failed: " + ex.Message);
-
-                if (showErrorMessage)
-                {
-                    MessageBox.Show(string.Format(Localization.OpenAsyncError, ex.Message));
-                }
-
-                return false;
-            }
-        }
-
-        private void CleanupFailedReplacementConnection(
-            string deviceId,
-            AudioPlaybackConnection? replacementConnection)
-        {
-            if (replacementConnection == null)
-            {
-                return;
-            }
-
-            if (audioPlaybackConnections.TryGetValue(deviceId, out var failedConnection) &&
-                ReferenceEquals(failedConnection, replacementConnection))
-            {
-                failedConnection.StateChanged -= AudioPlaybackConnection_ConnectionStateChanged;
-                audioPlaybackConnections.Remove(deviceId);
-                DisposePlaybackConnection(failedConnection, GetUiText("Failed resync", "再同期失敗"));
-                return;
-            }
-
-            DisposePlaybackConnection(replacementConnection, GetUiText("Failed resync", "再同期失敗"));
-        }
-
-        private void DisposePlaybackConnection(AudioPlaybackConnection connection, string operationLabel)
-        {
-            try
-            {
-                connection.Dispose();
-            }
-            catch (Exception ex)
-            {
-                Log(operationLabel + " dispose warning: " + ex.Message);
+                cancellation.Dispose();
             }
         }
 
@@ -2536,165 +1917,6 @@ namespace BTPlayer
             }
 
             cancellation.Cancel();
-            cancellation.Dispose();
-        }
-
-        private void ApplyPlaybackRuntimeSettings()
-        {
-            try
-            {
-                var currentProcess = Process.GetCurrentProcess();
-                originalPriorityClass ??= currentProcess.PriorityClass;
-
-                if (currentProcess.PriorityClass is ProcessPriorityClass.Idle
-                    or ProcessPriorityClass.BelowNormal
-                    or ProcessPriorityClass.Normal
-                    or ProcessPriorityClass.AboveNormal)
-                {
-                    currentProcess.PriorityClass = ProcessPriorityClass.High;
-                }
-            }
-            catch (Exception ex)
-            {
-                Log("Failed to apply playback process priority: " + ex.Message);
-            }
-
-            try
-            {
-                originalThreadPriority ??= Thread.CurrentThread.Priority;
-
-                if (Thread.CurrentThread.Priority is ThreadPriority.Lowest
-                    or ThreadPriority.BelowNormal
-                    or ThreadPriority.Normal)
-                {
-                    Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
-                }
-            }
-            catch (Exception ex)
-            {
-                Log("Failed to apply playback thread priority: " + ex.Message);
-            }
-
-            try
-            {
-                originalGcLatencyMode ??= GCSettings.LatencyMode;
-
-                if (GCSettings.LatencyMode != GCLatencyMode.SustainedLowLatency)
-                {
-                    GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
-                }
-            }
-            catch (Exception ex)
-            {
-                Log("Failed to apply playback GC latency mode: " + ex.Message);
-            }
-
-            try
-            {
-                if (!playbackTimerResolutionApplied && timeBeginPeriod(PlaybackTimerResolutionMs) == 0)
-                {
-                    playbackTimerResolutionApplied = true;
-                }
-            }
-            catch (Exception ex)
-            {
-                Log("Failed to apply playback timer resolution: " + ex.Message);
-            }
-
-            try
-            {
-                if (avrtTaskHandle == 0)
-                {
-                    avrtTaskHandle = AvSetMmThreadCharacteristics("Audio", out avrtTaskIndex);
-                    if (avrtTaskHandle != 0)
-                    {
-                        AvSetMmThreadPriority(avrtTaskHandle, AvrtPriority.High);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Log("Failed to apply playback MMCSS settings: " + ex.Message);
-            }
-        }
-
-        private void RestorePlaybackRuntimeSettingsIfIdle()
-        {
-            if (!string.IsNullOrWhiteSpace(currentOpenedDeviceId))
-            {
-                return;
-            }
-
-            RestorePlaybackRuntimeSettings();
-        }
-
-        private void RestorePlaybackRuntimeSettings()
-        {
-            try
-            {
-                if (originalPriorityClass.HasValue)
-                {
-                    Process.GetCurrentProcess().PriorityClass = originalPriorityClass.Value;
-                    originalPriorityClass = null;
-                }
-            }
-            catch (Exception ex)
-            {
-                Log("Failed to restore process priority: " + ex.Message);
-            }
-
-            try
-            {
-                if (originalThreadPriority.HasValue)
-                {
-                    Thread.CurrentThread.Priority = originalThreadPriority.Value;
-                    originalThreadPriority = null;
-                }
-            }
-            catch (Exception ex)
-            {
-                Log("Failed to restore thread priority: " + ex.Message);
-            }
-
-            try
-            {
-                if (originalGcLatencyMode.HasValue)
-                {
-                    GCSettings.LatencyMode = originalGcLatencyMode.Value;
-                    originalGcLatencyMode = null;
-                }
-            }
-            catch (Exception ex)
-            {
-                Log("Failed to restore GC latency mode: " + ex.Message);
-            }
-
-            try
-            {
-                if (playbackTimerResolutionApplied)
-                {
-                    timeEndPeriod(PlaybackTimerResolutionMs);
-                    playbackTimerResolutionApplied = false;
-                }
-            }
-            catch (Exception ex)
-            {
-                Log("Failed to restore timer resolution: " + ex.Message);
-            }
-
-            try
-            {
-                if (avrtTaskHandle != 0)
-                {
-                    AvRevertMmThreadCharacteristics(avrtTaskHandle);
-                    avrtTaskHandle = 0;
-                    avrtTaskIndex = 0;
-                }
-            }
-            catch (Exception ex)
-            {
-                Log("Failed to restore MMCSS settings: " + ex.Message);
-            }
         }
 
         /// <summary>
@@ -2717,19 +1939,29 @@ namespace BTPlayer
         /// </summary>
         private void StartDeviceWatcher()
         {
-            if (audioPlaybackConnections.Count > 0)
+            if (isClosing || IsDisposed || playbackBusy || audioPlaybackConnections.Count > 0)
             {
                 Log("Device watcher start skipped during audio connection.");
                 return;
             }
 
+            pendingRestoreDeviceId ??= lastSelectedDeviceId;
             StopDeviceWatcher(clearList: true);
-
-            deviceWatcher = DeviceInformation.CreateWatcher(AudioPlaybackConnection.GetDeviceSelector());
-            deviceWatcher.Added += DeviceWatcher_Added;
-            deviceWatcher.Updated += DeviceWatcher_Updated;
-            deviceWatcher.Removed += DeviceWatcher_Removed;
-            deviceWatcher.Start();
+            try
+            {
+                deviceWatcher = DeviceInformation.CreateWatcher(AudioPlaybackConnection.GetDeviceSelector());
+                deviceWatcher.Added += DeviceWatcher_Added;
+                deviceWatcher.Updated += DeviceWatcher_Updated;
+                deviceWatcher.Removed += DeviceWatcher_Removed;
+                deviceWatcher.Start();
+                Log("Device watcher started.");
+            }
+            catch (Exception ex)
+            {
+                StopDeviceWatcher(clearList: false);
+                Log("Device watcher unavailable: " + ex.Message);
+                SetConnectionState(Localization.ErrorCaption);
+            }
         }
 
         /// <summary>
@@ -2738,19 +1970,22 @@ namespace BTPlayer
         /// <param name="clearList"></param>
         private void StopDeviceWatcher(bool clearList)
         {
-            if (deviceWatcher != null)
+            var watcher = deviceWatcher;
+            deviceWatcher = null;
+            if (watcher != null)
             {
-                deviceWatcher.Added -= DeviceWatcher_Added;
-                deviceWatcher.Updated -= DeviceWatcher_Updated;
-                deviceWatcher.Removed -= DeviceWatcher_Removed;
-
-                if (deviceWatcher.Status == DeviceWatcherStatus.Started ||
-                    deviceWatcher.Status == DeviceWatcherStatus.EnumerationCompleted)
+                try
                 {
-                    deviceWatcher.Stop();
+                    watcher.Added -= DeviceWatcher_Added;
+                    watcher.Updated -= DeviceWatcher_Updated;
+                    watcher.Removed -= DeviceWatcher_Removed;
+                    if (watcher.Status is DeviceWatcherStatus.Started or DeviceWatcherStatus.EnumerationCompleted)
+                        watcher.Stop();
                 }
-
-                deviceWatcher = null;
+                catch (Exception ex)
+                {
+                    Log("Device watcher cleanup: " + ex.Message);
+                }
             }
 
             if (clearList)
@@ -2773,13 +2008,12 @@ namespace BTPlayer
 
         private void ResumeDeviceWatcherIfIdle()
         {
-            if (audioPlaybackConnections.Count > 0 || deviceWatcher != null || IsDisposed)
+            if (isClosing || playbackBusy || audioPlaybackConnections.Count > 0 || deviceWatcher != null || IsDisposed)
             {
                 return;
             }
 
             StartDeviceWatcher();
-            Log("Device watcher resumed.");
         }
 
         /// <summary>
@@ -2793,27 +2027,14 @@ namespace BTPlayer
                 return;
             }
 
-            if (audioPlaybackConnections.Count > 0)
+            if (playbackBusy || audioPlaybackConnections.Count > 0)
             {
                 Log("Refresh skipped during audio connection.");
                 EnsureDeviceSelection();
-                UpdateUiFromSelection();
                 return;
             }
 
-            // Connect / Open 中のデバイスがあれば最優先でそれを維持
-            if (!string.IsNullOrWhiteSpace(currentOpenedDeviceId))
-            {
-                lastSelectedDeviceId = currentOpenedDeviceId;
-            }
-            else if (audioPlaybackConnections.Count > 0)
-            {
-                lastSelectedDeviceId = audioPlaybackConnections.Keys.FirstOrDefault() ?? lastSelectedDeviceId;
-            }
-            else
-            {
-                lastSelectedDeviceId = GetSelectedDeviceId() ?? lastSelectedDeviceId;
-            }
+            lastSelectedDeviceId = GetSelectedDeviceId() ?? lastSelectedDeviceId;
 
             SaveLastSelectedDevice();
 
@@ -2895,65 +2116,30 @@ namespace BTPlayer
                 : name.Substring(0, maxLength - 1) + "…";
         }
 
-        private async Task ConnectOrDisconnectSelectedDeviceAsync()
-        {
-            var selectedDeviceId = GetSelectedDeviceId();
-            if (selectedDeviceId != null && audioPlaybackConnections.ContainsKey(selectedDeviceId))
-            {
-                await DisconnectSelectedDeviceAsync();
-                return;
-            }
-
-            await ConnectSelectedDeviceAsync();
-        }
-
         private async void Button_Connect_Click(object sender, EventArgs e)
         {
-            await ConnectOrDisconnectSelectedDeviceAsync();
+            var id = GetSelectedDeviceId();
+            bool connected = id != null && audioPlaybackConnections.ContainsKey(id);
+            await RunCommandAsync(connected ? PlaybackCommand.Disconnect : PlaybackCommand.Connect, id);
         }
 
         private async void Button_Open_Click(object sender, EventArgs e)
         {
-            var selectedDeviceId = GetSelectedDeviceId();
-            if (selectedDeviceId == null)
-            {
-                MessageBox.Show(Localization.DeviceSelectionCaption);
-                return;
-            }
-
-            if (currentOpenedDeviceId == selectedDeviceId)
-            {
-                await ResyncSelectedDeviceAsync();
-            }
-            else
-            {
-                await OpenSelectedDeviceAsync();
-            }
+            await OpenOrResyncSelectedDeviceAsync();
         }
 
         private void DataGridView_Device_SelectionChanged(object sender, EventArgs e)
         {
+            if (isClosing || suppressSelectionPersistence) return;
+            if (GetSelectedDeviceId() != null && dataGridView_Device.Focused) pendingRestoreDeviceId = null;
             UpdateUiFromSelection();
         }
 
         private async void DataGridView_Device_DoubleClick(object sender, EventArgs e)
         {
-            var selectedDeviceId = GetSelectedDeviceId();
-            if (selectedDeviceId == null)
-            {
-                return;
-            }
-
-            if (!audioPlaybackConnections.ContainsKey(selectedDeviceId))
-            {
-                await ConnectSelectedDeviceAsync();
-                return;
-            }
-
-            if (currentOpenedDeviceId != selectedDeviceId)
-            {
-                await OpenSelectedDeviceAsync();
-            }
+            var id = GetSelectedDeviceId();
+            if (id == null || currentOpenedDeviceId == id) return;
+            await RunCommandAsync(audioPlaybackConnections.ContainsKey(id) ? PlaybackCommand.Open : PlaybackCommand.Connect, id);
         }
 
         private void ExitXToolStripMenuItem_Click(object sender, EventArgs e)
@@ -2976,235 +2162,11 @@ namespace BTPlayer
             RefreshDeviceList();
         }
 
-        private void ToolStripButton_Settings_Click(object sender, EventArgs e)
-        {
-            using var settingsForm = new FormSettings(autoPlayOnDeviceConnected, compatibilityReopenOnOpen);
-            if (settingsForm.ShowDialog(this) != DialogResult.OK)
-            {
-                return;
-            }
-
-            autoPlayOnDeviceConnected = settingsForm.AutoPlayOnDeviceConnected;
-            compatibilityReopenOnOpen = settingsForm.CompatibilityReopenOnOpen;
-            SaveAppSettings();
-            Log("Settings saved. Auto open: " + autoPlayOnDeviceConnected + ", compatibility reopen: " + compatibilityReopenOnOpen);
-        }
-
         private void ToolStripButton_About_Click(object sender, EventArgs e)
         {
             WindowAbout about = new();
             about.ShowDialog();
         }
 
-        private async Task CheckForUpdatesForInit()
-        {
-            if (NetworkInterface.GetIsNetworkAvailable())
-            {
-                try
-                {
-                    string hv = null!;
-
-                    using Stream hcs = await Task.Run(() => Common.Network.GetWebStreamAsync(appUpdatechecker, Common.Network.GetUri("https://raw.githubusercontent.com/XyLe-GBP/btplayer/master/VERSIONINFO")));
-                    using StreamReader hsr = new(hcs);
-                    hv = await Task.Run(() => hsr.ReadToEndAsync());
-                    Common.GitHubLatestVersion = hv[8..].Replace("\n", "");
-
-                    FileVersionInfo ver = FileVersionInfo.GetVersionInfo(Application.ExecutablePath);
-
-                    if (ver.FileVersion != null)
-                    {
-                        switch (ver.FileVersion.ToString().CompareTo(hv[8..].Replace("\n", "")))
-                        {
-                            case -1:
-                                DialogResult dr = MessageBox.Show(Localization.LatestCaption + hv[8..].Replace("\n", "") + "\n" + Localization.CurrentCaption + ver.FileVersion + "\n" + Localization.UpdateConfirmCaption, Localization.MSGBoxConfirmCaption, MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                                if (dr == DialogResult.Yes)
-                                {
-                                    using FormSelectApplicationType formtype = new();
-                                    if (formtype.ShowDialog() == DialogResult.Cancel) return;
-
-                                    Common.ProgressType = 0;
-                                    Common.ProgressMax = 100;
-                                    using FormProgress form = new();
-                                    form.ShowDialog();
-
-                                    if (Common.Result == false)
-                                    {
-                                        Common.cts.Dispose();
-                                        MessageBox.Show(Localization.CancelledCaption, Localization.MSGBoxAbortedCaption, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                                        return;
-                                    }
-
-                                    string updpath = Directory.GetCurrentDirectory()[..Directory.GetCurrentDirectory().LastIndexOf('\\')];
-                                    File.Move(Directory.GetCurrentDirectory() + @"\res\updater.exe", updpath + @"\updater.exe");
-                                    string wtext;
-                                    switch (Common.ApplicationPortable)
-                                    {
-                                        case false:
-                                            {
-                                                wtext = Directory.GetCurrentDirectory() + "\r\nrelease";
-                                            }
-                                            break;
-                                        case true:
-                                            {
-                                                wtext = Directory.GetCurrentDirectory() + "\r\nportable";
-                                            }
-                                            break;
-                                    }
-                                    File.WriteAllText(updpath + @"\updater.txt", wtext);
-                                    File.Move(updpath + @"\updater.txt", updpath + @"\updater.dat");
-                                    if (File.Exists(Directory.GetCurrentDirectory() + @"\res\btplayer.zip"))
-                                    {
-                                        File.Move(Directory.GetCurrentDirectory() + @"\res\btplayer.zip", updpath + @"\btplayer.zip");
-                                    }
-
-                                    ProcessStartInfo pi = new()
-                                    {
-                                        FileName = updpath + @"\updater.exe",
-                                        Arguments = null,
-                                        UseShellExecute = true,
-                                        WindowStyle = ProcessWindowStyle.Normal,
-                                    };
-                                    Process.Start(pi);
-                                    Close();
-                                    return;
-                                }
-                                else
-                                {
-                                    DialogResult dr2 = MessageBox.Show(Localization.LatestCaption + hv[8..].Replace("\n", "") + "\n" + Localization.CurrentCaption + ver.FileVersion + "\n" + Localization.SiteOpenCaption, Localization.MSGBoxConfirmCaption, MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                                    if (dr2 == DialogResult.Yes)
-                                    {
-                                        Common.Utils.OpenURI("https://github.com/XyLe-GBP/btplayer/releases");
-                                        return;
-                                    }
-                                    else
-                                    {
-                                        return;
-                                    }
-                                }
-                            case 0:
-                                break;
-                            case 1:
-                                throw new Exception(hv[8..].Replace("\n", "").ToString() + " < " + ver.FileVersion.ToString());
-                        }
-                        return;
-                    }
-                }
-                catch (Exception)
-                {
-                    return;
-                }
-            }
-            else
-            {
-                return;
-            }
-        }
-
-        private async void ToolStripButton_Update_Click(object sender, EventArgs e)
-        {
-            if (NetworkInterface.GetIsNetworkAvailable())
-            {
-                try
-                {
-                    string hv = null!;
-
-                    using Stream hcs = await Task.Run(() => Common.Network.GetWebStreamAsync(appUpdatechecker, Common.Network.GetUri("https://raw.githubusercontent.com/XyLe-GBP/btplayer/master/VERSIONINFO")));
-                    using StreamReader hsr = new(hcs);
-                    hv = await Task.Run(() => hsr.ReadToEndAsync());
-                    Common.GitHubLatestVersion = hv[8..].Replace("\n", "");
-
-                    FileVersionInfo ver = FileVersionInfo.GetVersionInfo(Application.ExecutablePath);
-
-                    if (ver.FileVersion != null)
-                    {
-                        switch (ver.FileVersion.ToString().CompareTo(hv[8..].Replace("\n", "")))
-                        {
-                            case -1:
-                                DialogResult dr = MessageBox.Show(Localization.LatestCaption + hv[8..].Replace("\n", "") + "\n" + Localization.CurrentCaption + ver.FileVersion + "\n" + Localization.UpdateConfirmCaption, Localization.MSGBoxConfirmCaption, MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                                if (dr == DialogResult.Yes)
-                                {
-                                    using FormSelectApplicationType formtype = new();
-                                    if (formtype.ShowDialog() == DialogResult.Cancel) return;
-
-                                    Common.ProgressType = 7;
-                                    Common.ProgressMax = 100;
-                                    using FormProgress form = new();
-                                    form.ShowDialog();
-
-                                    if (Common.Result == false)
-                                    {
-                                        Common.cts.Dispose();
-                                        MessageBox.Show(Localization.CancelledCaption, Localization.MSGBoxAbortedCaption, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                                        return;
-                                    }
-
-                                    string updpath = Directory.GetCurrentDirectory()[..Directory.GetCurrentDirectory().LastIndexOf('\\')];
-                                    File.Move(Directory.GetCurrentDirectory() + @"\res\updater.exe", updpath + @"\updater.exe");
-                                    string wtext;
-                                    switch (Common.ApplicationPortable)
-                                    {
-                                        case false:
-                                            {
-                                                wtext = Directory.GetCurrentDirectory() + "\r\nrelease";
-                                            }
-                                            break;
-                                        case true:
-                                            {
-                                                wtext = Directory.GetCurrentDirectory() + "\r\nportable";
-                                            }
-                                            break;
-                                    }
-                                    File.WriteAllText(updpath + @"\updater.txt", wtext);
-                                    File.Move(updpath + @"\updater.txt", updpath + @"\updater.dat");
-                                    if (File.Exists(Directory.GetCurrentDirectory() + @"\res\btplayer.zip"))
-                                    {
-                                        File.Move(Directory.GetCurrentDirectory() + @"\res\btplayer.zip", updpath + @"\btplayer.zip");
-                                    }
-
-                                    ProcessStartInfo pi = new()
-                                    {
-                                        FileName = updpath + @"\updater.exe",
-                                        Arguments = null,
-                                        UseShellExecute = true,
-                                        WindowStyle = ProcessWindowStyle.Normal,
-                                    };
-                                    Process.Start(pi);
-                                    Close();
-                                    return;
-                                }
-                                else
-                                {
-                                    DialogResult dr2 = MessageBox.Show(this, Localization.LatestCaption + hv[8..].Replace("\n", "") + "\n" + Localization.CurrentCaption + ver.FileVersion + "\n" + Localization.SiteOpenCaption, Localization.MSGBoxConfirmCaption, MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-                                    if (dr2 == DialogResult.Yes)
-                                    {
-                                        Common.Utils.OpenURI("https://github.com/XyLe-GBP/btplayer/releases");
-                                        return;
-                                    }
-                                    else
-                                    {
-                                        return;
-                                    }
-                                }
-                            case 0:
-                                MessageBox.Show(this, Localization.LatestCaption + hv[8..].Replace("\n", "") + "\n" + Localization.CurrentCaption + ver.FileVersion + "\n" + Localization.UptodateCaption, Localization.DoneCaption, MessageBoxButtons.OK, MessageBoxIcon.Information);
-                                break;
-                            case 1:
-                                throw new Exception(hv[8..].Replace("\n", "").ToString() + " < " + ver.FileVersion.ToString());
-                        }
-                        return;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show(this, string.Format(Localization.UnExpectedErrorCaption, ex.ToString()), Localization.ErrorCaption, MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    return;
-                }
-            }
-            else
-            {
-                MessageBox.Show(this, Localization.NetworkNotConnectedCaption, Localization.ErrorCaption, MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return;
-            }
-        }
     }
 }

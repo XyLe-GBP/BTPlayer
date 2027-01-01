@@ -24,6 +24,7 @@
             toolStripButton_Remove = new ToolStripButton();
             toolStripButton_Refresh = new ToolStripButton();
             toolStripButton_Settings = new ToolStripButton();
+            toolStripButton_Latency = new ToolStripButton();
             toolStripSeparator1 = new ToolStripSeparator();
             toolStripButton_Exit = new ToolStripButton();
             toolStripButton_About = new ToolStripButton();
@@ -38,6 +39,8 @@
             label_Log = new Label();
             textBox_Log = new TextBox();
             panel_ActionBar = new Panel();
+            label_OutputPeriod = new Label();
+            label_OutputDetails = new Label();
             button_Connect = new Button();
             button_Open = new Button();
             toolStripButton_Update = new ToolStripButton();
@@ -56,7 +59,7 @@
             toolStrip_Main.BackColor = Color.White;
             toolStrip_Main.GripStyle = ToolStripGripStyle.Hidden;
             toolStrip_Main.ImageScalingSize = new Size(20, 20);
-            toolStrip_Main.Items.AddRange(new ToolStripItem[] { toolStripButton_Add, toolStripButton_Remove, toolStripButton_Refresh, toolStripButton_Settings, toolStripSeparator1, toolStripButton_Exit, toolStripButton_About, toolStripSeparator2, toolStripButton_Update });
+            toolStrip_Main.Items.AddRange(new ToolStripItem[] { toolStripButton_Add, toolStripButton_Remove, toolStripButton_Refresh, toolStripButton_Settings, toolStripButton_Latency, toolStripSeparator1, toolStripButton_Exit, toolStripButton_About, toolStripSeparator2, toolStripButton_Update });
             toolStrip_Main.Location = new Point(0, 0);
             toolStrip_Main.Name = "toolStrip_Main";
             toolStrip_Main.Padding = new Padding(12, 6, 12, 6);
@@ -98,6 +101,15 @@
             toolStripButton_Settings.Size = new Size(53, 20);
             toolStripButton_Settings.Text = "Settings";
             toolStripButton_Settings.Click += ToolStripButton_Settings_Click;
+            //
+            // toolStripButton_Latency
+            //
+            toolStripButton_Latency.DisplayStyle = ToolStripItemDisplayStyle.Text;
+            toolStripButton_Latency.Font = toolStripButton_Settings.Font;
+            toolStripButton_Latency.ForeColor = Color.FromArgb(0, 86, 148);
+            toolStripButton_Latency.Name = "toolStripButton_Latency";
+            toolStripButton_Latency.Text = "Measure latency";
+            toolStripButton_Latency.Click += ToolStripButton_Latency_Click;
             // 
             // toolStripSeparator1
             // 
@@ -265,10 +277,36 @@
             panel_ActionBar.BackColor = Color.Transparent;
             panel_ActionBar.Controls.Add(button_Connect);
             panel_ActionBar.Controls.Add(button_Open);
+            panel_ActionBar.Controls.Add(label_OutputPeriod);
+            panel_ActionBar.Controls.Add(label_OutputDetails);
             panel_ActionBar.Location = new Point(16, 648);
             panel_ActionBar.Name = "panel_ActionBar";
             panel_ActionBar.Size = new Size(1052, 56);
             panel_ActionBar.TabIndex = 3;
+            //
+            // label_OutputPeriod
+            //
+            label_OutputPeriod.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            label_OutputPeriod.AutoEllipsis = true;
+            label_OutputPeriod.Font = new Font("Yu Gothic UI", 12F, FontStyle.Bold);
+            label_OutputPeriod.ForeColor = Color.FromArgb(0, 86, 148);
+            label_OutputPeriod.Location = new Point(252, 1);
+            label_OutputPeriod.Name = "label_OutputPeriod";
+            label_OutputPeriod.Size = new Size(548, 28);
+            label_OutputPeriod.TextAlign = ContentAlignment.MiddleCenter;
+            label_OutputPeriod.Visible = false;
+            //
+            // label_OutputDetails
+            //
+            label_OutputDetails.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            label_OutputDetails.AutoEllipsis = true;
+            label_OutputDetails.Font = new Font("Yu Gothic UI", 9.5F);
+            label_OutputDetails.ForeColor = Color.FromArgb(64, 76, 92);
+            label_OutputDetails.Location = new Point(252, 29);
+            label_OutputDetails.Name = "label_OutputDetails";
+            label_OutputDetails.Size = new Size(548, 24);
+            label_OutputDetails.TextAlign = ContentAlignment.MiddleCenter;
+            label_OutputDetails.Visible = false;
             // 
             // button_Connect
             // 
@@ -356,6 +394,7 @@
         private ToolStripButton toolStripButton_Remove;
         private ToolStripButton toolStripButton_Refresh;
         private ToolStripButton toolStripButton_Settings;
+        private ToolStripButton toolStripButton_Latency;
         private ToolStripSeparator toolStripSeparator1;
         private ToolStripButton toolStripButton_Exit;
         private ToolStripButton toolStripButton_About;
@@ -370,6 +409,8 @@
         private Label label_Log;
         private TextBox textBox_Log;
         private Panel panel_ActionBar;
+        private Label label_OutputPeriod;
+        private Label label_OutputDetails;
         private Button button_Connect;
         private Button button_Open;
         private ToolStripButton toolStripButton_Update;

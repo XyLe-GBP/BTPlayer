@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="ja" data-mode="__MODE__">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BTPlayer · 遅延測定</title>
+<style>
+body{background:#eef3f8;color:#14283b;font:16px/1.65 system-ui,sans-serif;margin:0 auto;padding:5vh 24px;max-width:410px}
+[data-mode="probe"] .media,[data-mode="media"] .probe{display:none}
+video{width:100%;max-height:42vh;background:#14283b;border-radius:12px;margin-top:14px}
+input{width:100%;font:inherit}input::file-selector-button{padding:10px;border:1px solid #99aec4;border-radius:8px;background:white}
+strong{color:#005b9f;letter-spacing:.05em}h1{font-size:26px;margin:8px 0 24px}
+button{font:bold 18px system-ui;color:white;background:#006ebe;border:0;border-radius:12px;width:100%;padding:16px;margin-top:18px}
+button:disabled{opacity:.6}small{display:block;color:#455e75;margin-top:20px}
+#state{font-weight:600;min-height:2em}
+</style>
+<strong>BTPlayer</strong><h1>Bluetooth 音声遅延</h1>
+<p>Bluetooth の音声出力先にこの PC を選び、測定中は画面を開いたままにしてください。</p>
+<div class="media">
+  <p>スマホ内の音楽・動画を選びます。測定音は鳴りません。</p>
+  <input type="file" id="file" accept="audio/*,video/*" aria-label="音楽・動画を選択">
+  <video id="player" playsinline preload="metadata" hidden></video>
+  <small>ファイルはスマホで再生します。音の強弱を表す数値だけを LAN 内の PC に送ります。</small>
+</div>
+<p class="probe">約 2 秒ごとに短いテスト音が鳴ります。音量を下げてから開始してください。</p>
+<button id="toggle">開始</button>
+<p id="state" role="status">開始待ち</p>
+<small>停止後は PC 側で再度測定を開始し、新しい QR コードを読み取ってください。</small>
+<script>
+"use strict";
+const button = document.getElementById("toggle"), state = document.getElementById("state");
+const media = document.documentElement.dataset.mode === "media";
+const player = document.getElementById("player"), file = document.getElementById("file");
+let audio, socket, stopped = false;
+let waveform, objectUrl, scratch, partLength, mediaSource;
+const analysers = [];
+const branches = [];
+button.textContent = media ? "再生して測定" : "テスト音を開始";
+button.disabled = media;
+file.onchange = () => {
+  if (!file.files.length) return;
+  if (objectUrl) URL.revokeObjectURL(objectUrl);
+  objectUrl = URL.createObjectURL(file.files[0]);
+  player.src = objectUrl;
+  player.hidden = false;
+  button.disabled = stopped;
+  if (!stopped) state.textContent = audio ? "再生ボタンを押してください。" : "再生待ち";
+};
+player.onerror = () => {
+  state.textContent = "このファイルを再生できません。別の音楽・動画を選んでください。";
+  if (!audio) button.disabled = true;
+};
+// Return only 8 ms band energies, with the last bin ending at the graph head.
+function envelope(id) {
+  if (audio.state !== "running" || player.paused || player.seeking || player.readyState < 2) return id;
+  const rate = audio.sampleRate;
+  // Read several short histories at high sample rates. Only the analysis
+  // branches use delays. Playback is always connected directly to destination.
+  const stamp = audio.currentTime;
+  for (let i=0; i<analysers.length; i++) {
+    analysers[i].getFloatTimeDomainData(scratch);
+    waveform.set(scratch.subarray(scratch.length-partLength), waveform.length-(i+1)*partLength);
+  }
+  if (audio.currentTime - stamp > .004) return id;
+  const bins = Math.min(64, Math.floor(waveform.length * 125 / rate));
+  const message = new Uint8Array(4 + bins * 3);
+  message.set(new Uint8Array(id));
+  const g = 1 - Math.exp(-2*Math.PI*250/rate), h = 1 - Math.exp(-2*Math.PI*1450/rate);
+  let low = 0, high = 0, k = 4;
+  let index = waveform.length - Math.round(bins * rate / 125);
+  for (let n = bins - 1; n >= 0; n--) {
+    let a = 0, b = 0, c = 0;
+    const end = waveform.length - Math.round(n * rate / 125);
+    for (; index < end; index++) {
+      const x = waveform[index];
+      low += (x-low)*g;
+      high += (x-high)*h;
+      a += low*low;
+      b += (high-low)*(high-low);
+      c += (x-high)*(x-high);
+    }
+    for (const energy of [a,b,c])
+      message[k++] = Math.max(0, Math.min(110, Math.round(110+10*Math.log10(energy*125/rate))));
+  }
+  return message;
+}
+function sweep(reverse) {
+  const rate = audio.sampleRate;
+  const wave = audio.createBuffer(1, Math.round(0.040 * rate), rate);
+  const samples = wave.getChannelData(0);
+  for (let i = 0; i < samples.length; i++) {
+    const t = i / rate;
+    const phase = reverse ? 3300*t - 30000*t*t : 900*t + 30000*t*t;
+    samples[i] = 0.12 * Math.min(1, t/0.003, (0.040-t)/0.003) * Math.sin(2*Math.PI*phase);
+  }
+  return wave;
+}
+function stop(text) {
+  if (stopped) return;
+  stopped = true;
+  if (socket) socket.close();
+  if (mediaSource) {
+    for (const branch of branches) {
+      try { mediaSource.disconnect(branch); } catch {}
+    }
+    branches.length = analysers.length = 0;
+    scratch = waveform = null;
+  }
+  if (audio && !media) audio.close().catch(()=>{});
+  state.textContent = text;
+  button.textContent = "測定終了";
+  button.disabled = true;
+}
+button.onclick = async () => {
+  if (audio) return stop("測定を停止しました。");
+  try {
+    audio = new (window.AudioContext || window.webkitAudioContext)({latencyHint:"interactive"});
+    const resumed = audio.resume();
+    if (media) {
+      const source = audio.createMediaElementSource(player);
+      mediaSource = source;
+      source.connect(audio.destination);
+      const parts = Math.ceil(audio.sampleRate*.512 / 32768);
+      partLength = Math.ceil(audio.sampleRate*.512 / parts);
+      scratch = new Float32Array(32768);
+      waveform = new Float32Array(parts * partLength);
+      for (let i=0; i<parts; i++) {
+        const analyser = audio.createAnalyser();
+        analyser.fftSize = scratch.length;
+        if (!i) {
+          source.connect(analyser);
+          branches.push(analyser);
+        }
+        else {
+          const history = audio.createDelay(1);
+          history.delayTime.value = i * partLength / audio.sampleRate;
+          source.connect(history);
+          branches.push(history);
+          history.connect(analyser);
+        }
+        analysers.push(analyser);
+      }
+      player.controls = true;
+      await Promise.all([resumed, player.play()]);
+    } else {
+      // Start the audio path during the user gesture, before the first probe.
+      const silent = audio.createBufferSource();
+      silent.buffer = audio.createBuffer(1,128,audio.sampleRate);
+      silent.connect(audio.destination);
+      silent.start();
+    }
+    button.textContent = media ? "測定を停止（再生は継続）" : "停止";
+    state.textContent = "PC に接続中…";
+    await resumed;
+    if (stopped) return;
+    const waves = media ? [] : [sweep(false),sweep(true)];
+    socket = new WebSocket("ws://" + location.host + location.pathname + "/probe");
+    socket.binaryType = "arraybuffer";
+    socket.onmessage = event => {
+      if (media) {
+        if (stopped || !(event.data instanceof ArrayBuffer) || event.data.byteLength !== 4) return stop("測定を終了しました。");
+        const values = envelope(event.data);
+        socket.send(values);
+        state.textContent = values.byteLength === 4 ? "再生待ち" : "測定中　PC で遅延を確認できます。";
+        return;
+      }
+      if (stopped || audio.state !== "running" || !/^\d+$/.test(event.data)) return stop("音声が中断されました。");
+      const index = Number(event.data);
+      const node = audio.createBufferSource();
+      node.buffer = waves[index % 2];
+      node.connect(audio.destination);
+      node.start();
+      socket.send(event.data);
+      state.textContent = "測定中　" + (index+1) + " 回目";
+    };
+    socket.onclose = () => stop("PC との測定を終了しました。");
+    socket.onerror = () => stop("PC と接続できません。");
+  } catch { stop("音声を開始できません。端末が再生できる形式を選んでください。"); }
+};
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && audio) stop("画面を閉じたため停止しました。");
+});
+</script>
+</html>
