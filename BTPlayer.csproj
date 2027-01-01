@@ -2,26 +2,41 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationIcon>Properties\BTPlayer.ico</ApplicationIcon>
     <UseWPF>True</UseWPF>
     <PackageIcon>BTPlayer_icon.png</PackageIcon>
-    <AssemblyVersion>1.21.2620.720</AssemblyVersion>
-    <FileVersion>1.21.2620.720</FileVersion>
+    <AssemblyVersion>1.22.2720.101</AssemblyVersion>
+    <FileVersion>1.22.2720.101</FileVersion>
     <Company>XyLe</Company>
     <Copyright>Copyright © 2026 XyLe. All Rights Reserved.</Copyright>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="tests\**\*.cs" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="QRCoder" Version="1.10.0" />
+    <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+    <None Update="Properties\NAudio-LICENSE.txt" Link="res\NAudio-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="src\Latency\Sender.html" LogicalName="BTPlayer.Sender.html" />
+    <None Include="$(NuGetPackageRoot)qrcoder\1.10.0\LICENSE.txt" Link="res\QRCoder-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 
   <ItemGroup>
     <Content Include="Properties\BTPlayer.ico" />
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="ApplicationUpdater\ApplicationUpdater.vcxproj" />
+    <ProjectReference Include="ApplicationUpdater\ApplicationUpdater.vcxproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
+
+  <Target Name="CopyApplicationUpdater" AfterTargets="Build" Condition="Exists('$(MSBuildProjectDirectory)\bin\$(Configuration)\updater.exe')">
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\bin\$(Configuration)\updater.exe" DestinationFolder="$(TargetDir)res" SkipUnchangedFiles="true" />
+  </Target>
 
   <ItemGroup>
     <Resource Include="Properties\BTPlayer_icon.png">
