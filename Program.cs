@@ -1,5 +1,3 @@
-using System.IO;
-
 namespace BTPlayer
 {
     internal static class Program
@@ -8,12 +6,10 @@ namespace BTPlayer
         ///  The main entry point for the application.
         /// </summary>
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
-            // To customize application configuration such as set high DPI settings or default font,
-            // see https://aka.ms/applicationconfiguration.
-            string mutexName = "mca-coh-gui";
-            System.Threading.Mutex mutex = new(false, mutexName);
+            bool audioDiagnosticsMode = args.Contains("--audio-diagnostics", StringComparer.OrdinalIgnoreCase);
+            using var mutex = new Mutex(false, "BTPlayer.AudioPlayback");
 
             bool hasHandle = false;
             try
@@ -31,14 +27,8 @@ namespace BTPlayer
                     MessageBox.Show("Multiple launch of applications is not allowed.", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
                 }
-                if (!File.Exists(Directory.GetCurrentDirectory() + @"\res\updater.exe"))
-                {
-                    MessageBox.Show("The required file 'updater.exe' does not exist.\nClose the application.", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    return;
-                }
-
                 ApplicationConfiguration.Initialize();
-                Application.Run(new FormMain());
+                Application.Run(new FormMain(audioDiagnosticsMode));
             }
             finally
             {
@@ -46,7 +36,6 @@ namespace BTPlayer
                 {
                     mutex.ReleaseMutex();
                 }
-                mutex.Close();
             }
         }
     }
